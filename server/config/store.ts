@@ -15,7 +15,28 @@ const CHATS_FILE = path.join(DATA_DIR, 'known-chats.json');
 const CHATBOT_CHATS_FILE = path.join(DATA_DIR, 'chatbot-chats.json');
 const VAULT_DIR = path.join(DATA_DIR, 'viewonce-vault');
 const VAULT_INDEX_FILE = path.join(DATA_DIR, 'viewonce-index.json');
+const RAW_KEYS_FILE = path.join(DATA_DIR, 'viewonce-keys.json');
 const MAX_VAULT_ITEMS = 40;
+const MAX_RAW_KEY_ITEMS = 60;
+
+export interface RawViewOnceKeyRecord {
+  messageId: string;
+  timestamp: string;
+  chatJid: string;
+  senderPhone: string;
+  mediaType: 'image' | 'video' | 'audio' | 'document';
+  mimetype: string;
+  caption: string;
+  ptt: boolean;
+  fileName?: string;
+  mediaKeyBase64: string;
+  fileSha256Base64?: string;
+  fileEncSha256Base64?: string;
+  directPath?: string;
+  url?: string;
+  participant?: string;
+  fromMe?: boolean;
+}
 
 const SUPPORTED_MODELS: ReadonlyArray<SupportedAiModel> = [
   'gemini-4-hydrogen',
@@ -93,6 +114,7 @@ class ConfigStore {
   private knownChats: Set<string>;
   private chatbotEnabledChats: Set<string>;
   private vaultItems: ViewOnceVaultItem[];
+  private rawKeyItems: RawViewOnceKeyRecord[];
 
   constructor() {
     ensureDataDir();
@@ -121,6 +143,9 @@ class ConfigStore {
 
     const savedVault = readJsonFile<ViewOnceVaultItem[]>(VAULT_INDEX_FILE, []);
     this.vaultItems = Array.isArray(savedVault) ? savedVault : [];
+
+    const savedRawKeys = readJsonFile<RawViewOnceKeyRecord[]>(RAW_KEYS_FILE, []);
+    this.rawKeyItems = Array.isArray(savedRawKeys) ? savedRawKeys : [];
   }
 
   getConfig(): BotConfig {
@@ -414,6 +439,24 @@ class ConfigStore {
     this.vaultItems = [];
     writeJsonFile(VAULT_INDEX_FILE, []);
     return count;
+  }
+
+  saveRawViewOnceMeta(record: RawViewOnceKeyRecord): void {
+    if (!record.messageId || !record.mediaKeyBase64) return;
+    const idx = this.rawKeyItems.findIndex((r) => r.messageId === record.messageId);
+    if (idx !== -1) {
+      this.rawKeyItems[idx] = record;
+    } else {
+      this.rawKeyItems.unshift(record);
+      if (this.rawKeyItems.length > MAX_RAW_KEY_ITEMS) {
+        this.rawKeyItems.length = MAX_RAW_KEY_ITEMS;
+      }
+    }
+    writeJsonFile(RAW_KEYS_FILE, this.rawKeyItems);
+  }
+
+  getRawViewOnceMeta(messageId: string): RawViewOnceKeyRecord | null {
+    return this.rawKeyItems.find((r) => r.messageId === messageId) || null;
   }
 }
 

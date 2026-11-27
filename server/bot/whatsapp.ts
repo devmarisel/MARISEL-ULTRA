@@ -7,11 +7,13 @@ import makeWASocket, {
   proto,
   useMultiFileAuthState,
   type AnyMessageContent,
+  type CacheStore,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import crypto from 'crypto';
 import fs from 'fs';
+import NodeCache from 'node-cache';
 import path from 'path';
 import pino from 'pino';
 import { geminiService } from '../ai/gemini.ts';
@@ -38,6 +40,7 @@ import {
   decryptViewOnceBuffer,
   extractViewOnceMedia,
   registerViewOnceCommands,
+  toRawViewOnceKeyRecord,
 } from './commands/viewonce.ts';
 import { registerWebAndFunCommands } from './commands/webAndFun.ts';
 
@@ -45,6 +48,16 @@ const AUTH_DIR = path.resolve(process.cwd(), 'auth_info_baileys');
 const MAX_LOGS = 150;
 const MAX_CACHED_MESSAGES = 800;
 const silentLogger = pino({ level: 'silent' });
+
+function toBaileysCacheStore(cache: NodeCache): CacheStore {
+  return {
+    get: <T>(key: string) => cache.get<T>(key),
+    set: <T>(key: string, value: T) => cache.set(key, value),
+    del: (key: string) => cache.del(key),
+    flushAll: () => cache.flushAll(),
+    close: () => cache.close(),
+  };
+}
 
 registerGeneralCommands();
 registerViewOnceCommands();
@@ -157,6 +170,9 @@ export class WhatsAppBotManager {
   private logs: ActivityLogEntry[] = [];
   private sentMessageIds = new Set<string>();
   private rawMessagesCache = new Map<string, WAMessage>();
+  private msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
+  private mediaCache = new NodeCache({ stdTTL: 60 * 30, useClones: false });
+  private userDevicesCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
   private recentMessagesCache = new Map<
     string,
     {
@@ -389,6 +405,13 @@ export class WhatsAppBotManager {
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 30_000,
         keepAliveIntervalMs: 25_000,
+        retryRequestDelayMs: 250,
+        maxMsgRetryCount: 5,
+        enableAutoSessionRecreation: true,
+        enableRecentMessageCache: true,
+        msgRetryCounterCache: toBaileysCacheStore(this.msgRetryCounterCache),
+        mediaCache: toBaileysCacheStore(this.mediaCache),
+        userDevicesCache: toBaileysCacheStore(this.userDevicesCache),
         getMessage: async (key) => {
           if (!key.id) return undefined;
           return this.rawMessagesCache.get(key.id)?.message || undefined;
@@ -529,7 +552,12 @@ export class WhatsAppBotManager {
       });
 
       sock.ev.on('messages.upsert', async (event) => {
-        if (event.type !== 'notify') return;
+        if (event.type !== 'notify') {
+          for (const msg of event.messages) {
+            this.cacheSyncedMessage(msg);
+          }
+          return;
+        }
         for (const msg of event.messages) {
           await this.handleIncomingMessage(sock, msg).catch((err) => {
             const errMsg = err instanceof Error ? err.message : String(err);
@@ -871,6 +899,53 @@ export class WhatsAppBotManager {
     };
   }
 
+  private cacheRawMessage(msg: WAMessage): void {
+    const msgId = msg.key?.id;
+    if (!msgId || !msg.message) return;
+    this.rawMessagesCache.set(msgId, msg);
+    if (this.rawMessagesCache.size > 1000) {
+      const oldestRaw = this.rawMessagesCache.keys().next().value;
+      if (oldestRaw) this.rawMessagesCache.delete(oldestRaw);
+    }
+  }
+
+  private persistViewOnceKeys(msg: WAMessage, senderPhone: string): ReturnType<typeof extractViewOnceMedia> {
+    if (!msg.message || !msg.key?.id || !msg.key?.remoteJid) return null;
+    const viewOncePayload = extractViewOnceMedia(msg.message);
+    if (!viewOncePayload) return null;
+    const record = toRawViewOnceKeyRecord({
+      messageId: msg.key.id,
+      chatJid: msg.key.remoteJid,
+      senderPhone,
+      participant: msg.key.participant || msg.key.participantAlt || undefined,
+      fromMe: Boolean(msg.key.fromMe),
+      extracted: viewOncePayload,
+    });
+    if (record) {
+      configStore.saveRawViewOnceMeta(record);
+    }
+    return viewOncePayload;
+  }
+
+  private cacheSyncedMessage(msg: WAMessage): void {
+    if (!msg.message || !msg.key) return;
+    const chatJid = msg.key.remoteJid;
+    if (!chatJid || chatJid === 'status@broadcast' || chatJid.endsWith('@newsletter')) {
+      return;
+    }
+    this.cacheRawMessage(msg);
+    const isGroup = chatJid.endsWith('@g.us');
+    const rawSenderJid = isGroup
+      ? msg.key.participant || msg.key.participantAlt || chatJid
+      : msg.key.remoteJidAlt || chatJid;
+    const altSenderJid = isGroup ? msg.key.participantAlt : msg.key.remoteJidAlt;
+    const senderPhone =
+      extractDigitsFromJid(altSenderJid) ||
+      extractDigitsFromJid(rawSenderJid) ||
+      'unknown';
+    this.persistViewOnceKeys(msg, senderPhone);
+  }
+
   private cacheRecentMessage(
     msg: WAMessage,
     chatJid: string,
@@ -973,13 +1048,7 @@ export class WhatsAppBotManager {
     }
 
     // Cache raw WAMessage (keeps View-Once media keys intact even if opened later)
-    if (msgId) {
-      this.rawMessagesCache.set(msgId, msg);
-      if (this.rawMessagesCache.size > 1000) {
-        const oldestRaw = this.rawMessagesCache.keys().next().value;
-        if (oldestRaw) this.rawMessagesCache.delete(oldestRaw);
-      }
-    }
+    this.cacheRawMessage(msg);
 
     // Cache non-protocol incoming messages for Anti-Delete
     if (!msg.key.fromMe) {
@@ -992,8 +1061,8 @@ export class WhatsAppBotManager {
       Boolean(botOwnPhone && extractDigitsFromJid(chatJid) === botOwnPhone) ||
       Boolean(botOwnLid && extractDigitsFromJid(chatJid) === botOwnLid);
 
-    // Active Auto View-Once Interception (also works in owner's self-chat for testing)
-    const viewOncePayload = extractViewOnceMedia(msg.message);
+    // Persist View-Once decryption keys to disk immediately (so manual .vv works even after restarts)
+    const viewOncePayload = this.persistViewOnceKeys(msg, senderPhone);
     if (viewOncePayload && config.autoViewOnce && (!msg.key.fromMe || isSelfChat)) {
       try {
         const buffer = await decryptViewOnceBuffer(

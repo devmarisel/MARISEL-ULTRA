@@ -2,5 +2,7 @@
   "name": "MARISEL-X ULTRA",
   "description": "Production WhatsApp Multi-Device bot and control console powered by Baileys and Google Gemini, developed by MARISEL DEV.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

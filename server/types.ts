@@ -104,7 +104,6 @@ export type CommandCategory =
   | 'Music & Media'
   | 'Group'
   | 'AI'
-  | 'Translate'
   | 'Developer'
   | 'Converters'
   | 'Math & Finance'

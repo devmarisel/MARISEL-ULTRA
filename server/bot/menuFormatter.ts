@@ -1,10 +1,11 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type { BotConfig, CommandCategory, CommandDefinition } from '../types.ts';
 
 const MENU_IMAGE_PATH = path.resolve(
   process.cwd(),
-  'src/assets/images/marisel_menu_banner_1795799723777.jpg'
+  'public/assets/aistudio/dbea63705042847012930d6ca41f0e31_2a2abc28.jpg'
 );
 
 // WhatsApp collapses long messages at ~4000 left-to-right marks with a native "Read more" toggle
@@ -20,21 +21,19 @@ export const ALL_CATEGORIES: ReadonlyArray<CommandCategory> = [
   'Converters',
   'Math & Finance',
   'Web & Fun',
-  'Translate',
   'Owner',
 ];
 
 const CATEGORY_BADGES: Record<CommandCategory, string> = {
   'View-Once': '👁️ VIEW-ONCE & PRIVACY',
   'Music & Media': '🎵 MUSIC & MEDIA DOWNLOADER',
-  AI: '🤖 GEMINI AI STUDIO',
+  AI: '🤖 GEMINI AI & TRANSLATE',
   General: '⚡ CORE & TELEMETRY',
   Group: '🛡️ GROUP ADMINISTRATION',
   Developer: '💻 DEVELOPER & CRYPTO',
-  Converters: '🔄 UNIT CONVERTERS',
+  Converters: '🔄 SMART CONVERTERS',
   'Math & Finance': '📐 MATH & FINANCE',
   'Web & Fun': '🌐 LIVE WEB APIS & GAMES',
-  Translate: '🌍 INSTANT TRANSLATE',
   Owner: '👑 OWNER CONTROLS',
 };
 
@@ -85,8 +84,7 @@ export function resolveCategoryArg(raw: string | undefined): CommandCategory | n
     admin: 'Group',
     ai: 'AI',
     gemini: 'AI',
-    translate: 'Translate',
-    lang: 'Translate',
+    translate: 'AI',
     dev: 'Developer',
     developer: 'Developer',
     code: 'Developer',
@@ -107,15 +105,10 @@ export function resolveCategoryArg(raw: string | undefined): CommandCategory | n
   return aliases[q] || null;
 }
 
-export function buildMenuBannerCaption(config: BotConfig, commandCount: number): string {
-  return [
-    `╔══════════════════════════════╗`,
-    `║   ⚡ *𝐌𝐀𝐑𝐈𝐒𝐄𝐋-𝐗 𝐔𝐋𝐓𝐑𝐀* ⚡   ║`,
-    `╚══════════════════════════════╝`,
-    `◈ *Developer:* ${config.developer}`,
-    `◈ *Prefix:* [ ${config.prefix} ] · *Commands:* ${commandCount}`,
-    `◈ *Full Command Codex follows below* 👇`,
-  ].join('\n');
+function buildRamBar(percent: number): string {
+  const clamped = Math.min(100, Math.max(0, Math.round(percent)));
+  const filled = Math.round((clamped / 100) * 10);
+  return `[${'█'.repeat(filled)}${'░'.repeat(10 - filled)}] ${clamped}%`;
 }
 
 export function buildMenuText(params: {
@@ -123,6 +116,7 @@ export function buildMenuText(params: {
   commands: CommandDefinition[];
   uptimeMs: number;
   userName: string;
+  latencyMs?: number;
   categoryFilter?: CommandCategory | null;
   page?: number;
   includeReadMore?: boolean;
@@ -132,6 +126,7 @@ export function buildMenuText(params: {
     commands,
     uptimeMs,
     userName,
+    latencyMs = 120,
     categoryFilter,
     page = 1,
     includeReadMore = true,
@@ -149,17 +144,17 @@ export function buildMenuText(params: {
     const slice = items.slice((safePage - 1) * pageSize, safePage * pageSize);
 
     const lines = [
-      `╭───〔 *${config.botName}* 〕───╮`,
-      `│ Category : ${CATEGORY_BADGES[categoryFilter] || categoryFilter} (${items.length})`,
-      `│ Page     : ${safePage} / ${totalPages}`,
-      `│ Prefix   : [ ${p} ]`,
-      `╰──────────────────────────╯`,
+      `┌─❖ ◈ *${config.botName}* ◈`,
+      `│ CATEGORY : ${CATEGORY_BADGES[categoryFilter] || categoryFilter} (${items.length})`,
+      `│ PAGE     : ${safePage} / ${totalPages}`,
+      `│ PREFIX   : [ ${p} ]`,
+      `└─❖`,
       ``,
     ];
 
     for (const cmd of slice) {
       const tag = cmd.ownerOnly ? ' *(Owner)*' : '';
-      lines.push(`┃ ◈ \`${p}${cmd.name}\`${tag} — ${cmd.description}`);
+      lines.push(`│ ◈ \`${p}${cmd.name}\`${tag} — ${cmd.description}`);
     }
 
     if (totalPages > 1) {
@@ -171,24 +166,27 @@ export function buildMenuText(params: {
     return lines.join('\n');
   }
 
+  const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+  const totalRamBytes = os.totalmem();
+  const freeRamBytes = os.freemem();
+  const totalRamGb = Math.max(1, Math.round(totalRamBytes / 1024 / 1024 / 1024));
+  const usedHostPct = Math.round(((totalRamBytes - freeRamBytes) / totalRamBytes) * 100);
+  const speedStr = `${(Math.max(50, latencyMs) / 1000).toFixed(1)}s`;
+
   const headerLines: string[] = [
-    `╔═══════════════════════════════╗`,
-    `║   ⚡ *𝐌𝐀𝐑𝐈𝐒𝐄𝐋-𝐗 𝐔𝐋𝐓𝐑𝐀* ⚡    ║`,
-    `╚═══════════════════════════════╝`,
-    `╭─❖ *𝐒𝐘𝐒𝐓𝐄𝐌 𝐓𝐄𝐋𝐄𝐌𝐄𝐓𝐑𝐘* ❖─╮`,
-    `┃ ✦ *User*      : ${userName}`,
-    `┃ ✦ *Developer* : ${config.developer}`,
-    `┃ ✦ *Owner*     : ${ownerDisplay}`,
-    `┃ ✦ *Prefix*    : [ ${p} ]`,
-    `┃ ✦ *Uptime*    : ${formatDuration(uptimeMs)}`,
-    `┃ ✦ *Commands*  : ${commands.length} Active`,
-    `┃ ✦ *View-Once* : ${config.autoViewOnce ? 'Auto-Vault ON' : 'Manual (.vv)'}`,
-    `┃ ✦ *Anti-Del*  : ${config.antiDelete ? 'Active' : 'Off'}`,
-    `┃ ✦ *Music DL*  : MP3 Engine Ready`,
-    `┃ ✦ *AI Engine* : ${config.aiEnabled ? config.aiModel : 'Disabled'}`,
-    `╰──────────────────────────╯`,
-    ``,
-    `✨ *Tap "Read more" to view ALL ${commands.length} commands* ✨`,
+    `┌─❖ ◈ *${config.botName}* ◈`,
+    `│ OWNER   : ${ownerDisplay}`,
+    `│ USER    : ${userName}`,
+    `│ PREFIX  : [ ${p} ]`,
+    `│ HOST    : Panel (${os.platform()})`,
+    `│ PLUGINS : ${commands.length}`,
+    `│ MODE    : ${config.aiChatbotGlobal ? 'Auto-AI' : 'Public'}`,
+    `│ VERSION : 2.0.0`,
+    `│ UPTIME  : ${formatDuration(uptimeMs)}`,
+    `│ SPEED   : ${speedStr}`,
+    `│ USAGE   : ${rssMb} MB of ${totalRamGb} GB`,
+    `│ RAM     : ${buildRamBar(usedHostPct)}`,
+    `└─❖`,
   ];
 
   const categoryBlocks: string[] = [];
@@ -197,34 +195,29 @@ export function buildMenuText(params: {
     if (catCmds.length === 0) continue;
 
     const block: string[] = [
-      `╭━━━〔 ${CATEGORY_BADGES[cat]} (${catCmds.length}) 〕━━━╮`,
+      `┌──『 *${CATEGORY_BADGES[cat]}* (${catCmds.length}) 』`,
     ];
 
-    const perRow = 3;
-    for (let i = 0; i < catCmds.length; i += perRow) {
-      const row = catCmds
-        .slice(i, i + perRow)
-        .map((c) => `\`${p}${c.name}\``)
-        .join('  ·  ');
-      block.push(`┃ ◈ ${row}`);
+    for (const c of catCmds) {
+      const tag = c.ownerOnly ? ' 👑' : '';
+      block.push(`│ ◈ \`${p}${c.name}\`${tag}`);
     }
-    block.push(`╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`);
+    block.push(`└──────────────────────────`);
     categoryBlocks.push(block.join('\n'));
   }
 
   const footerLines = [
     ``,
-    `╭─❖ *𝐐𝐔𝐈𝐂𝐊 𝐒𝐓𝐀𝐑𝐓* ❖─╮`,
-    `┃ • \`${p}vv\` / \`${p}vv2\` — Retrieve View-Once media`,
-    `┃ • \`${p}play <song>\` — Download MP3 music`,
-    `┃ • \`${p}lyrics <song>\` — Live song lyrics`,
-    `┃ • \`${p}ai <prompt>\` — Ask Google Gemini`,
-    `┃ • \`${p}help <cmd>\` — View exact usage`,
-    `┃ • \`${p}searchcmd <word>\` — Find any command`,
-    `╰──────────────────────────╯`,
-    `_Powered by ${config.botName} · ${config.developer}_`,
+    `┌──『 *QUICK GUIDE* 』`,
+    `│ • Reply to View-Once with \`${p}vv\` or \`${p}vv2\``,
+    `│ • Download MP3 song with \`${p}play <song>\``,
+    `│ • Translate anything with \`${p}translate <lang> <text>\``,
+    `│ • Ask Gemini AI with \`${p}ai <prompt>\``,
+    `│ • Command syntax: \`${p}help <command>\``,
+    `└──────────────────────────`,
+    `_⚡ Powered by ${config.botName} · ${config.developer}_`,
   ];
 
-  const separator = includeReadMore ? `${WHATSAPP_READ_MORE}\n\n` : '\n\n';
+  const separator = includeReadMore ? `${WHATSAPP_READ_MORE}\n` : '\n\n';
   return `${headerLines.join('\n')}${separator}${categoryBlocks.join('\n\n')}\n${footerLines.join('\n')}`;
 }

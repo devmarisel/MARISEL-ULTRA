@@ -507,4 +507,25 @@ export function registerOwnerCommands(): void {
       );
     },
   });
+
+  commandRegistry.register({
+    name: 'sendmsg',
+    category: 'Owner',
+    description: 'Send a direct WhatsApp message to any phone number (Owner only)',
+    usage: 'sendmsg <number> <message>',
+    ownerOnly: true,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const phone = (ctx.args[0] || '').replace(/\D/g, '');
+      const text = ctx.args.slice(1).join(' ').trim();
+      if (phone.length < 7 || !text) {
+        await ctx.reply(
+          `Usage: \`${ctx.prefix}sendmsg 233501234567 Hello from MARISEL-X ULTRA\``
+        );
+        return;
+      }
+      await ctx.sendToChat(`${phone}@s.whatsapp.net`, { text });
+      await ctx.reply(`Message delivered to +${phone}.`);
+    },
+  });
 }

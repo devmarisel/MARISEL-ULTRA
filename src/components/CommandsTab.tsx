@@ -24,7 +24,7 @@ interface CommandsTabProps {
   }>;
 }
 
-const MENU_BANNER_SRC = '/src/assets/images/marisel_menu_banner_1795799723777.jpg';
+const MENU_BANNER_SRC = '/assets/aistudio/dbea63705042847012930d6ca41f0e31_2a2abc28.jpg';
 
 const CATEGORIES: ReadonlyArray<'All' | CommandCategory> = [
   'All',
@@ -37,7 +37,6 @@ const CATEGORIES: ReadonlyArray<'All' | CommandCategory> = [
   'Converters',
   'Math & Finance',
   'Web & Fun',
-  'Translate',
   'Owner',
 ];
 
@@ -139,7 +138,7 @@ export function CommandsTab({
               </code>
               ,{' '}
               <code className="font-mono text-emerald-400">
-                {prefix}km2mi 42.195
+                {prefix}convert 42.2 km mi
               </code>
               ,{' '}
               <code className="font-mono text-emerald-400">
@@ -364,52 +363,59 @@ export function CommandsTab({
           </div>
 
           {state.config.menuImageEnabled && (
-            <div className="rounded-lg overflow-hidden border border-white/[0.08] bg-[#090D14] aspect-video">
-              {!bannerError ? (
-                <img
-                  src={MENU_BANNER_SRC}
-                  alt="MARISEL-X ULTRA menu banner"
-                  referrerPolicy="no-referrer"
-                  onError={() => setBannerError(true)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400 bg-gradient-to-br from-[#0D1420] to-[#090D14]">
-                  <Shield className="w-6 h-6 text-emerald-400" />
-                  <span className="text-xs font-medium">MARISEL-X ULTRA</span>
-                </div>
-              )}
+            <div className="rounded-lg overflow-hidden border border-white/[0.08] bg-[#090D14]">
+              <div className="aspect-video overflow-hidden">
+                {!bannerError ? (
+                  <img
+                    src={MENU_BANNER_SRC}
+                    alt="MARISEL-X ULTRA Sukuna card thumbnail"
+                    referrerPolicy="no-referrer"
+                    onError={() => setBannerError(true)}
+                    className="w-full h-full object-cover object-center"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-slate-400 bg-gradient-to-br from-[#0D1420] to-[#090D14]">
+                    <Shield className="w-6 h-6 text-emerald-400" />
+                    <span className="text-xs font-medium">{state.config.botName}</span>
+                  </div>
+                )}
+              </div>
+              <div className="px-3 py-2 bg-[#131B29] border-t border-white/[0.06]">
+                <p className="text-xs font-semibold text-white truncate">
+                  {state.config.botName}
+                </p>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {state.config.developer}
+                </p>
+              </div>
             </div>
           )}
 
           <pre className="p-4 rounded-lg bg-[#090D14] border border-white/[0.07] text-[11px] leading-relaxed font-mono text-slate-200 whitespace-pre-wrap overflow-x-auto max-h-[520px]">
-{`╔═══════════════════════════════╗
-║  ⚡ 𝐌𝐀𝐑𝐈𝐒𝐄𝐋-𝐗 𝐔𝐋𝐓𝐑𝐀 ⚡   ║
-╚═══════════════════════════════╝
-╭─❖ SYSTEM TELEMETRY ❖─╮
-│ ✦ Developer : ${state.config.developer}
-│ ✦ Owner     : ${state.config.ownerName}${state.config.ownerNumber ? ` (+${state.config.ownerNumber})` : ''}
-│ ✦ Prefix    : [ ${prefix} ]
-│ ✦ Commands  : ${commands.length} Active
-│ ✦ Uptime    : ${uptimeDisplay}
-│ ✦ View-Once : ${state.config.autoViewOnce ? 'Auto-Vault ON' : 'Manual (.vv)'}
-│ ✦ Music DL  : MP3 Engine Ready
-│ ✦ AI Engine : ${state.config.aiEnabled ? state.config.aiModel : 'Disabled'}
-╰──────────────────────╯
-
-✨ Tap "Read more" to view ALL ${commands.length} commands ✨
-──────────── [ Read more ] ────────────
+{`┌─❖ ◈ *${state.config.botName}* ◈
+│ OWNER   : ${state.config.ownerName}${state.config.ownerNumber ? ` (+${state.config.ownerNumber})` : ''}
+│ USER    : ${state.config.ownerName}
+│ PREFIX  : [ ${prefix} ]
+│ HOST    : Panel (linux)
+│ PLUGINS : ${commands.length}
+│ MODE    : ${state.config.aiChatbotGlobal ? 'Auto-AI' : 'Public'}
+│ VERSION : 2.0.0
+│ UPTIME  : ${uptimeDisplay}
+│ SPEED   : 0.1s
+│ RAM     : [████████░░] 80%
+└─❖
+... Read more
 
 ${CATEGORIES.filter((c) => c !== 'All')
   .map((cat) => {
     const sample = commands
       .filter((cmd) => cmd.category === cat)
-      .slice(0, 6)
-      .map((cmd) => `${prefix}${cmd.name}`)
-      .join(' · ');
-    return `╭─〔 ${cat} (${categoryCounts[cat] || 0}) 〕\n┃ ◈ ${sample}${(categoryCounts[cat] || 0) > 6 ? ' ...' : ''}`;
+      .slice(0, 5)
+      .map((cmd) => `│ ◈ ${prefix}${cmd.name}`)
+      .join('\n');
+    return `┌──『 *${cat}* (${categoryCounts[cat] || 0}) 』\n${sample}${(categoryCounts[cat] || 0) > 5 ? '\n│ ...' : ''}\n└──────────────────────────`;
   })
-  .join('\n')}`}
+  .join('\n\n')}`}
           </pre>
         </section>
       </div>

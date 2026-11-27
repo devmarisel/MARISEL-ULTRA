@@ -54,14 +54,38 @@ async function translateLiveApi(text: string, tlCode: string): Promise<string> {
 }
 
 const LANG_NAME_TO_CODE: Record<string, string> = {
-  spanish: 'es', french: 'fr', german: 'de', italian: 'it', portuguese: 'pt',
-  arabic: 'ar', chinese: 'zh-CN', japanese: 'ja', korean: 'ko', russian: 'ru',
-  hindi: 'hi', turkish: 'tr', dutch: 'nl', polish: 'pl', swedish: 'sv',
-  danish: 'da', norwegian: 'no', finnish: 'fi', greek: 'el', hebrew: 'iw',
-  indonesian: 'id', malay: 'ms', thai: 'th', vietnamese: 'vi', swahili: 'sw',
-  yoruba: 'yo', igbo: 'ig', hausa: 'ha', amharic: 'am', zulu: 'zu',
-  twi: 'ak', akan: 'ak', latin: 'la', bengali: 'bn', urdu: 'ur', punjabi: 'pa',
-  english: 'en',
+  spanish: 'es', es: 'es',
+  french: 'fr', fr: 'fr',
+  german: 'de', de: 'de',
+  italian: 'it', it: 'it',
+  portuguese: 'pt', pt: 'pt',
+  arabic: 'ar', ar: 'ar',
+  chinese: 'zh-CN', zh: 'zh-CN',
+  japanese: 'ja', ja: 'ja',
+  korean: 'ko', ko: 'ko',
+  russian: 'ru', ru: 'ru',
+  hindi: 'hi', hi: 'hi',
+  turkish: 'tr', tr: 'tr',
+  dutch: 'nl', nl: 'nl',
+  polish: 'pl', pl: 'pl',
+  swedish: 'sv', sv: 'sv',
+  greek: 'el', el: 'el',
+  hebrew: 'iw', he: 'iw',
+  indonesian: 'id', id: 'id',
+  malay: 'ms', ms: 'ms',
+  thai: 'th', th: 'th',
+  vietnamese: 'vi', vi: 'vi',
+  swahili: 'sw', sw: 'sw',
+  yoruba: 'yo', yo: 'yo',
+  igbo: 'ig', ig: 'ig',
+  hausa: 'ha', ha: 'ha',
+  amharic: 'am', am: 'am',
+  zulu: 'zu', zu: 'zu',
+  twi: 'ak', akan: 'ak',
+  latin: 'la', la: 'la',
+  bengali: 'bn', bn: 'bn',
+  urdu: 'ur', ur: 'ur',
+  english: 'en', en: 'en',
 };
 
 async function runGeminiTask(
@@ -76,7 +100,6 @@ async function runGeminiTask(
   }
 
   const quotedText = getQuotedText(ctx);
-
   const input = (ctx.rawArgs.trim() || quotedText.trim()).trim();
   if (!input) {
     await ctx.reply(`Usage: \`${ctx.prefix}${ctx.commandName} ${emptyExample}\``);
@@ -111,132 +134,16 @@ async function runGeminiTask(
   }
 }
 
-const AI_WORKFLOW_SPECS: Array<[string, string, string, string]> = [
-  ['summarize', 'Summarize text into crisp key points', '<text or reply>', 'Summarize the following text clearly with bullet points and key takeaways.'],
-  ['tldr', 'Generate a 2-sentence TL;DR summary', '<text or reply>', 'Provide an ultra-concise 2-sentence TL;DR summary of this content.'],
-  ['eli5', 'Explain a complex topic like I am 5', '<topic>', 'Explain this concept simply with an intuitive real-world analogy suitable for a beginner.'],
-  ['grammar', 'Fix grammar, spelling, and punctuation', '<text>', 'Correct all grammar, spelling, and punctuation mistakes while preserving the original meaning. Show the corrected version clearly.'],
-  ['proofread', 'Proofread and polish writing clarity', '<text>', 'Proofread this text, provide a polished version, and briefly list key improvements made.'],
-  ['rewrite', 'Rewrite text for clarity and impact', '<text>', 'Rewrite this text so it reads smoothly, clearly, and persuasively.'],
-  ['formal', 'Rewrite text in professional formal tone', '<text>', 'Rewrite this text in a polished, formal business tone.'],
-  ['casual', 'Rewrite text in friendly conversational tone', '<text>', 'Rewrite this text in a warm, natural, casual tone.'],
-  ['expand', 'Expand a short note into full detail', '<idea>', 'Expand this brief note into a well-structured, detailed explanation.'],
-  ['shorten', 'Condense text without losing meaning', '<text>', 'Condense this text to roughly half its length while retaining all critical facts.'],
-  ['bullets', 'Convert text into structured bullet points', '<text>', 'Convert this text into clean, scannable bullet points grouped logically.'],
-  ['titlegen', 'Generate 8 compelling titles or subject lines', '<topic>', 'Generate 8 concise, high-impact titles for this topic.'],
-  ['headline', 'Create punchy editorial or landing headlines', '<product/topic>', 'Write 6 crisp, memorable headlines for this subject.'],
-  ['slogan', 'Generate 6 memorable brand slogans', '<brand description>', 'Create 6 short, memorable brand slogans with brief rationale.'],
-  ['tagline', 'Craft 5 concise product taglines', '<product>', 'Generate 5 sharp taglines under 8 words each.'],
-  ['bio', 'Write a clean social or WhatsApp bio', '<details>', 'Write 3 concise, tasteful profile bio options based on these details.'],
-  ['caption', 'Generate social media post captions', '<topic>', 'Write 4 engaging social captions tailored for clarity and engagement.'],
-  ['hashtags', 'Generate relevant niche hashtags', '<topic>', 'Provide 15 relevant, non-spammy hashtags organized by reach (broad, medium, niche).'],
-  ['tweet', 'Draft a concise X/Twitter post or thread', '<topic>', 'Draft a sharp, engaging post under 280 characters plus an optional 3-part thread outline.'],
-  ['linkedin', 'Draft a professional LinkedIn post', '<topic>', 'Write a thoughtful, authentic LinkedIn post with a strong opening hook and clear takeaway.'],
-  ['email', 'Draft a clear professional email', '<purpose>', 'Write a concise, well-structured email with Subject line, greeting, body, and sign-off.'],
-  ['coldemail', 'Write an outreach email with value prop', '<offer & audience>', 'Draft a short, respectful cold outreach email focused on value and a low-friction CTA.'],
-  ['apology', 'Draft a sincere professional apology', '<situation>', 'Write a sincere, accountable, and constructive apology message.'],
-  ['coverletter', 'Draft a tailored job cover letter', '<role & background>', 'Write a concise, persuasive cover letter tailored to this role and background.'],
-  ['resume', 'Improve resume bullet points with impact', '<experience>', 'Rewrite these resume bullets using strong action verbs and measurable outcomes.'],
-  ['interview', 'Generate interview questions & sample answers', '<role>', 'List 6 likely interview questions for this role with concise model answer strategies.'],
-  ['pitch', 'Create a 60-second startup elevator pitch', '<idea>', 'Craft a crisp 60-second elevator pitch covering problem, solution, market, and traction angle.'],
-  ['swot', 'Perform a SWOT analysis', '<business/project>', 'Provide a structured SWOT analysis (Strengths, Weaknesses, Opportunities, Threats).'],
-  ['prd', 'Draft a concise Product Requirements outline', '<feature>', 'Write a practical mini-PRD with Problem, Goals, User Stories, Acceptance Criteria, and Risks.'],
-  ['roadmap', 'Build a phased project execution roadmap', '<project>', 'Create a realistic phased roadmap (Phase 1 MVP, Phase 2 Growth, Phase 3 Scale).'],
-  ['okrs', 'Generate measurable Objectives & Key Results', '<goal>', 'Write 2 clear Objectives with 3 measurable Key Results each.'],
-  ['userstory', 'Write Agile user stories & acceptance criteria', '<feature>', 'Write Agile user stories in As-a/I-want/So-that format with Given/When/Then criteria.'],
-  ['bugreport', 'Format a clean engineering bug report', '<issue description>', 'Format this into a structured bug report: Summary, Steps to Reproduce, Expected vs Actual, Severity.'],
-  ['changelog', 'Draft release notes from raw commits/notes', '<changes>', 'Convert these raw notes into clean user-facing release notes grouped by Added, Fixed, Improved.'],
-  ['docs', 'Generate technical documentation for code/API', '<code or spec>', 'Write clear technical documentation including overview, parameters, examples, and edge cases.'],
-  ['readme', 'Generate a clean GitHub README.md template', '<project>', 'Generate a concise, practical README.md outline for this project.'],
-  ['explaincode', 'Explain code line-by-line in plain English', '<code>', 'Explain what this code does step-by-step, highlighting potential edge cases.'],
-  ['debug', 'Diagnose bugs and propose exact fixes', '<error or code>', 'Analyze the error or code, identify the root cause, and provide the corrected code.'],
-  ['refactor', 'Refactor code for readability and safety', '<code>', 'Refactor this code cleanly without changing behavior, explaining key improvements.'],
-  ['codereview', 'Perform a senior security & quality review', '<code>', 'Review this code for bugs, security risks, edge cases, and performance bottlenecks.'],
-  ['unittest', 'Generate unit tests for code/function', '<code>', 'Write comprehensive unit tests covering normal cases and boundary edge cases.'],
-  ['regex', 'Create and explain a regular expression', '<pattern requirement>', 'Provide the exact regular expression, sample matches/non-matches, and breakdown.'],
-  ['sql', 'Write an optimized SQL query from plain English', '<requirement>', 'Write a clean, parameterized SQL query fulfilling this requirement and explain any indexes needed.'],
-  ['bash', 'Generate a safe shell/bash command or script', '<task>', 'Provide a clean, safe bash command or script with brief explanation of flags.'],
-  ['dockerfile', 'Generate a production multi-stage Dockerfile', '<stack>', 'Write a secure, lean multi-stage Dockerfile for this stack.'],
-  ['ts', 'Write TypeScript types/functions for a task', '<requirement>', 'Provide clean, strictly typed TypeScript code for this requirement.'],
-  ['py', 'Write clean Python code for a task', '<requirement>', 'Provide clean, idiomatic Python code for this requirement.'],
-  ['js', 'Write modern JavaScript code for a task', '<requirement>', 'Provide clean ES2022+ JavaScript code for this requirement.'],
-  ['rust', 'Write safe Rust code for a task', '<requirement>', 'Provide idiomatic Rust code with proper error handling.'],
-  ['go', 'Write idiomatic Go code for a task', '<requirement>', 'Provide clean Go code with proper error handling.'],
-  ['htmlcss', 'Generate clean responsive HTML/Tailwind snippet', '<component>', 'Write clean semantic HTML with Tailwind CSS classes for this component.'],
-  ['apiplan', 'Design REST API endpoints & schemas', '<resource>', 'Design clean RESTful endpoints, HTTP methods, status codes, and JSON payloads.'],
-  ['dbschema', 'Design relational database tables & relations', '<app idea>', 'Design normalized database tables, columns, primary/foreign keys, and indexes.'],
-  ['bigo', 'Analyze time and space complexity', '<algorithm or code>', 'Determine the Big-O time and space complexity with clear reasoning.'],
-  ['algo', 'Explain an algorithm with pseudocode', '<algorithm>', 'Explain how this algorithm works, its complexity, and clean pseudocode.'],
-  ['mathsolve', 'Solve a math problem step-by-step', '<problem>', 'Solve this math problem showing clear step-by-step reasoning and final answer.'],
-  ['physics', 'Explain or solve a physics problem', '<question>', 'Explain the physics principles and solve the problem with proper SI units.'],
-  ['chem', 'Explain chemistry concepts or balance equations', '<topic/equation>', 'Answer clearly, balance chemical equations if present, and explain the reaction/concept.'],
-  ['biology', 'Explain biology concepts clearly', '<topic>', 'Provide an accurate, well-structured biology explanation.'],
-  ['history', 'Summarize historical events & context', '<event/era>', 'Summarize the key dates, causes, major figures, and historical impact.'],
-  ['geo', 'Provide geographical facts & overview', '<place>', 'Provide accurate geography, climate, population context, and key facts.'],
-  ['flashcards', 'Create Q&A study flashcards from a topic', '<topic/notes>', 'Generate 8 concise Question & Answer flashcards for active recall study.'],
-  ['studyplan', 'Build a focused study schedule', '<subject & timeframe>', 'Create a realistic, structured study plan with milestones.'],
-  ['quizai', 'Generate a 5-question multiple-choice quiz', '<topic>', 'Create 5 multiple-choice questions on this topic with the answer key at the bottom.'],
-  ['debate', 'Present strong arguments for both sides', '<motion>', 'Present the strongest arguments FOR and AGAINST this proposition objectively.'],
-  ['proscons', 'List structured pros and cons', '<option>', 'Provide a balanced Pros and Cons breakdown to aid decision-making.'],
-  ['decision', 'Build a weighted decision matrix', '<options>', 'Compare these options across key criteria and give a clear recommendation.'],
-  ['brainstorm', 'Generate 10 creative ideas for a goal', '<goal>', 'Brainstorm 10 practical, original ideas grouped by angle.'],
-  ['naming', 'Generate 10 brand or project names', '<description>', 'Suggest 10 distinctive, easy-to-pronounce names with short meaning notes.'],
-  ['recipe', 'Create a step-by-step recipe from ingredients', '<ingredients/dish>', 'Write a clear recipe with ingredients list, prep time, and numbered steps.'],
-  ['workout', 'Design a tailored exercise routine', '<goal & equipment>', 'Create a safe, structured workout plan with sets, reps, and rest times.'],
-  ['mealplan', 'Draft a balanced daily meal plan', '<goal/diet>', 'Create a practical breakfast, lunch, dinner, and snack meal plan.'],
-  ['budget', 'Create a monthly budget allocation plan', '<income & goals>', 'Propose a practical budget allocation breakdown with savings targets.'],
-  ['tripplan', 'Plan a day-by-day travel itinerary', '<destination & days>', 'Create a realistic day-by-day travel itinerary with local highlights.'],
-  ['itinerary', 'Organize an event or trip schedule', '<details>', 'Build a clean time-blocked itinerary for this event or trip.'],
-  ['story', 'Write a captivating short story', '<premise>', 'Write a vivid, engaging short story based on this premise.'],
-  ['poem', 'Compose an original poem', '<theme>', 'Write an expressive original poem on this theme.'],
-  ['haiku', 'Write 3 haikus (5-7-5) on a theme', '<theme>', 'Compose 3 traditional 5-7-5 haikus on this theme.'],
-  ['lyrics', 'Write original song lyrics', '<mood/theme>', 'Write original song lyrics with Verse, Chorus, and Bridge sections.'],
-  ['script', 'Write a short video or skit script', '<concept>', 'Write a punchy short script with scene cues and dialogue.'],
-  ['speech', 'Draft an impactful speech', '<occasion>', 'Write a memorable speech with a strong opening, core message, and closing.'],
-  ['businessplan', 'Outline a lean one-page business plan', '<idea>', 'Create a lean business plan: Value Prop, Target Customer, Channels, Revenue, Costs.'],
-  ['marketing', 'Suggest practical marketing channels & tactics', '<product>', 'Recommend 6 high-ROI marketing tactics tailored to this product.'],
-  ['seo', 'Generate SEO keywords & meta description', '<page topic>', 'Provide primary/secondary SEO keywords, title tag, and meta description (<160 chars).'],
-  ['motivate', 'Deliver grounded, practical encouragement', '<situation>', 'Offer thoughtful, motivating encouragement focused on actionable next steps.'],
-  ['roast', 'Write a playful, lighthearted friendly roast', '<topic/name>', 'Write a clever, lighthearted, non-offensive playful roast.'],
-];
-
-const TRANSLATION_TARGETS: Array<[string, string, string]> = [
-  ['toes', 'Spanish', 'es'],
-  ['tofr', 'French', 'fr'],
-  ['tode', 'German', 'de'],
-  ['toit', 'Italian', 'it'],
-  ['topt', 'Portuguese', 'pt'],
-  ['toar', 'Arabic', 'ar'],
-  ['tozh', 'Simplified Chinese', 'zh-CN'],
-  ['toja', 'Japanese', 'ja'],
-  ['toko', 'Korean', 'ko'],
-  ['toru', 'Russian', 'ru'],
-  ['tohi', 'Hindi', 'hi'],
-  ['totr', 'Turkish', 'tr'],
-  ['tonl', 'Dutch', 'nl'],
-  ['topl', 'Polish', 'pl'],
-  ['tosv', 'Swedish', 'sv'],
-  ['toda', 'Danish', 'da'],
-  ['tono', 'Norwegian', 'no'],
-  ['tofi', 'Finnish', 'fi'],
-  ['toel', 'Greek', 'el'],
-  ['tohe', 'Hebrew', 'iw'],
-  ['toid', 'Indonesian', 'id'],
-  ['toms', 'Malay', 'ms'],
-  ['toth', 'Thai', 'th'],
-  ['tovi', 'Vietnamese', 'vi'],
-  ['tosw', 'Swahili', 'sw'],
-  ['toyo', 'Yoruba', 'yo'],
-  ['toig', 'Igbo', 'ig'],
-  ['toha', 'Hausa', 'ha'],
-  ['toam', 'Amharic', 'am'],
-  ['tozu', 'Zulu', 'zu'],
-  ['totw', 'Twi (Akan)', 'ak'],
-  ['tolatin', 'Latin', 'la'],
-  ['topidgin', 'West African Pidgin', 'en'],
-  ['tobn', 'Bengali', 'bn'],
-  ['tour', 'Urdu', 'ur'],
-  ['topa', 'Punjabi', 'pa'],
+const CORE_AI_TASKS: Array<[string, string, string, string]> = [
+  ['summarize', 'Summarize text or a replied message into key points', '<text or reply>', 'Summarize the following text clearly with concise bullet points and key takeaways.'],
+  ['tldr', 'Generate a crisp 2-sentence TL;DR summary', '<text or reply>', 'Provide an ultra-concise 2-sentence TL;DR summary of this content.'],
+  ['grammar', 'Fix grammar, spelling, and punctuation', '<text>', 'Correct all grammar, spelling, and punctuation mistakes while preserving original meaning. Return the corrected text cleanly.'],
+  ['rewrite', 'Rewrite text for clarity and polish', '<text>', 'Rewrite this text so it reads smoothly, clearly, and naturally.'],
+  ['email', 'Draft a clean professional email', '<purpose>', 'Write a concise, well-structured email with Subject line, greeting, body, and sign-off.'],
+  ['explaincode', 'Explain code step-by-step in plain English', '<code>', 'Explain what this code does step-by-step, highlighting potential edge cases.'],
+  ['debug', 'Diagnose bugs/errors and propose exact fixes', '<error or code>', 'Analyze the error or code, identify the root cause, and provide the corrected code.'],
+  ['sql', 'Write a clean parameterized SQL query from plain English', '<requirement>', 'Write a clean, parameterized SQL query fulfilling this requirement and briefly explain any indexes needed.'],
+  ['eli5', 'Explain a complex topic simply with an analogy', '<topic>', 'Explain this concept simply with a clear real-world analogy.'],
 ];
 
 export function registerAiCommands(): void {
@@ -244,7 +151,7 @@ export function registerAiCommands(): void {
     name: 'ai',
     aliases: ['ask', 'gemini'],
     category: 'AI',
-    description: 'Ask Google Gemini AI a question with contextual memory',
+    description: 'Ask Google Gemini AI any question with contextual memory',
     usage: 'ai <your prompt>',
     ownerOnly: false,
     cooldownSec: 2,
@@ -356,8 +263,9 @@ export function registerAiCommands(): void {
 
   commandRegistry.register({
     name: 'translate',
+    aliases: ['tr'],
     category: 'AI',
-    description: 'Translate text into any target language via Gemini or live Translate API',
+    description: 'Translate text or replied message into any language via Gemini or Google Translate API',
     usage: 'translate <language> <text>',
     ownerOnly: false,
     cooldownSec: 2,
@@ -375,25 +283,28 @@ export function registerAiCommands(): void {
         : (raw || quotedText);
       const targetCode = mappedCode || 'en';
 
-      if (geminiService.isConfigured() && ctx.config.aiEnabled) {
-        try {
-          const ans = await geminiService.generateReply(
-            ctx.chatJid,
-            `Translate accurately into ${mappedCode ? firstWord : 'English'}. Output only the natural translation.\n\nText:\n${textToTranslate}`,
-            { useContext: false }
-          );
-          await ctx.reply(ans);
-          return;
-        } catch {
-          // Fallback to live Google Translate API below
-        }
+      try {
+        const translated = await translateLiveApi(textToTranslate, targetCode);
+        await ctx.reply(translated);
+        return;
+      } catch {
+        // Fallback to Gemini below
       }
-      const translated = await translateLiveApi(textToTranslate, targetCode);
-      await ctx.reply(translated);
+
+      if (geminiService.isConfigured() && ctx.config.aiEnabled) {
+        const ans = await geminiService.generateReply(
+          ctx.chatJid,
+          `Translate accurately into ${mappedCode ? firstWord : 'English'}. Output only the natural translation.\n\nText:\n${textToTranslate}`,
+          { useContext: false }
+        );
+        await ctx.reply(ans);
+        return;
+      }
+      await ctx.reply('Translation API temporarily unavailable.');
     },
   });
 
-  for (const [name, description, example, instruction] of AI_WORKFLOW_SPECS) {
+  for (const [name, description, example, instruction] of CORE_AI_TASKS) {
     commandRegistry.register({
       name,
       category: 'AI',
@@ -402,52 +313,6 @@ export function registerAiCommands(): void {
       ownerOnly: false,
       cooldownSec: 2,
       execute: async (ctx) => runGeminiTask(ctx, instruction, example, false),
-    });
-  }
-
-  for (const [cmdName, language, langCode] of TRANSLATION_TARGETS) {
-    commandRegistry.register({
-      name: cmdName,
-      category: 'Translate',
-      description: `Translate text or replied message into ${language}`,
-      usage: `${cmdName} <text or reply>`,
-      ownerOnly: false,
-      cooldownSec: 2,
-      execute: async (ctx) => {
-        const input = (ctx.rawArgs.trim() || getQuotedText(ctx)).trim();
-        if (!input) {
-          await ctx.reply(`Usage: \`${ctx.prefix}${cmdName} Hello, how are you?\``);
-          return;
-        }
-        if (geminiService.isConfigured() && ctx.config.aiEnabled && cmdName === 'topidgin') {
-          try {
-            const ans = await geminiService.generateReply(
-              ctx.chatJid,
-              `Translate the user's text naturally into ${language}. Return only the clean translation.\n\nUser input:\n${input}`,
-              { useContext: false }
-            );
-            await ctx.reply(ans);
-            return;
-          } catch {
-            // Fallback below
-          }
-        }
-        try {
-          const translated = await translateLiveApi(input, langCode);
-          await ctx.reply(`*${language}:*\n${translated}`);
-        } catch (err) {
-          if (geminiService.isConfigured() && ctx.config.aiEnabled) {
-            await runGeminiTask(
-              ctx,
-              `Translate the user's text naturally and accurately into ${language}.`,
-              'Hello, how are you?',
-              false
-            );
-            return;
-          }
-          await ctx.reply(`Translation error: ${err instanceof Error ? err.message : 'Failed'}`);
-        }
-      },
     });
   }
 }

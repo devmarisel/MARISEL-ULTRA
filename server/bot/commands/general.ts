@@ -3,7 +3,6 @@ import os from 'os';
 import { commandRegistry } from '../commandRegistry.ts';
 import {
   ALL_CATEGORIES,
-  buildMenuBannerCaption,
   buildMenuText,
   formatDuration,
   getMenuImageBuffer,
@@ -15,7 +14,7 @@ export function registerGeneralCommands(): void {
     name: 'menu',
     aliases: ['commands', 'cmd', 'allcmds', 'fullmenu'],
     category: 'General',
-    description: 'Display the full stylish unified command menu with Read More',
+    description: 'Display the full stylish Sukuna command menu with Read More',
     usage: 'menu [category] [page]',
     ownerOnly: false,
     cooldownSec: 3,
@@ -29,29 +28,46 @@ export function registerGeneralCommands(): void {
       const page = Number(ctx.args[1]) || Number(ctx.args[0]) || 1;
       const isDashboard = ctx.chatJid === 'dashboard@local';
 
+      if (!isDashboard && ctx.sock) {
+        await ctx.sock
+          .sendMessage(ctx.chatJid, { react: { text: '⚡', key: ctx.msg.key } })
+          .catch(() => {});
+      }
+
+      const latencyMs = Math.max(50, Date.now() - ctx.receivedAtMs);
       const text = buildMenuText({
         config: ctx.config,
         commands: commandRegistry.listDefinitions(),
         uptimeMs,
         userName: ctx.pushName || 'User',
+        latencyMs,
         categoryFilter: cat,
         page,
         includeReadMore: !isDashboard,
       });
 
-      if (!cat && !isDashboard && ctx.config.menuImageEnabled) {
+      if (!isDashboard && ctx.config.menuImageEnabled) {
         const imgBuffer = getMenuImageBuffer();
         if (imgBuffer) {
-          await ctx
-            .sendToChat(
-              ctx.chatJid,
-              {
-                image: imgBuffer,
-                caption: buildMenuBannerCaption(ctx.config, commandRegistry.count()),
+          await ctx.sendToChat(
+            ctx.chatJid,
+            {
+              text,
+              contextInfo: {
+                externalAdReply: {
+                  title: ctx.config.botName,
+                  body: ctx.config.developer,
+                  thumbnail: imgBuffer,
+                  mediaType: 1,
+                  renderLargerThumbnail: true,
+                  sourceUrl: ctx.config.repoUrl,
+                  showAdAttribution: true,
+                },
               },
-              ctx.msg
-            )
-            .catch(() => {});
+            },
+            ctx.msg
+          );
+          return;
         }
       }
 
