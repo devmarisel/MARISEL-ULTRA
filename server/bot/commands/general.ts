@@ -1,0 +1,499 @@
+import dns from 'dns/promises';
+import os from 'os';
+import { commandRegistry } from '../commandRegistry.ts';
+import {
+  ALL_CATEGORIES,
+  buildMenuBannerCaption,
+  buildMenuText,
+  formatDuration,
+  getMenuImageBuffer,
+  resolveCategoryArg,
+} from '../menuFormatter.ts';
+
+export function registerGeneralCommands(): void {
+  commandRegistry.register({
+    name: 'menu',
+    aliases: ['commands', 'cmd', 'allcmds', 'fullmenu'],
+    category: 'General',
+    description: 'Display the full stylish unified command menu with Read More',
+    usage: 'menu [category] [page]',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const state = ctx.getRuntimeState();
+      const uptimeMs = state.connectedAt
+        ? Date.now() - new Date(state.connectedAt).getTime()
+        : process.uptime() * 1000;
+
+      const cat = resolveCategoryArg(ctx.args[0]);
+      const page = Number(ctx.args[1]) || Number(ctx.args[0]) || 1;
+      const isDashboard = ctx.chatJid === 'dashboard@local';
+
+      const text = buildMenuText({
+        config: ctx.config,
+        commands: commandRegistry.listDefinitions(),
+        uptimeMs,
+        userName: ctx.pushName || 'User',
+        categoryFilter: cat,
+        page,
+        includeReadMore: !isDashboard,
+      });
+
+      if (!cat && !isDashboard && ctx.config.menuImageEnabled) {
+        const imgBuffer = getMenuImageBuffer();
+        if (imgBuffer) {
+          await ctx
+            .sendToChat(
+              ctx.chatJid,
+              {
+                image: imgBuffer,
+                caption: buildMenuBannerCaption(ctx.config, commandRegistry.count()),
+              },
+              ctx.msg
+            )
+            .catch(() => {});
+        }
+      }
+
+      await ctx.reply(text);
+    },
+  });
+
+  commandRegistry.register({
+    name: 'help',
+    aliases: ['h'],
+    category: 'General',
+    description: 'Show usage details for a command or list categories',
+    usage: 'help [command]',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const target = ctx.args[0]?.toLowerCase().replace(/^[.!#/]/, '');
+      if (target) {
+        const cmd = commandRegistry.get(target);
+        if (!cmd) {
+          await ctx.reply(
+            `No command named "${target}" was found. Try \`${ctx.prefix}searchcmd ${target}\` or \`${ctx.prefix}menu\`.`
+          );
+          return;
+        }
+        const aliasesText = cmd.aliases?.length
+          ? cmd.aliases.map((a) => `${ctx.prefix}${a}`).join(', ')
+          : 'None';
+        await ctx.reply(
+          [
+            `*Command Help — ${ctx.prefix}${cmd.name}*`,
+            `• Category: ${cmd.category}`,
+            `• Description: ${cmd.description}`,
+            `• Usage: \`${ctx.prefix}${cmd.usage}\``,
+            `• Aliases: ${aliasesText}`,
+            `• Access: ${cmd.ownerOnly ? 'Owner Only' : 'Everyone'}`,
+            `• Cooldown: ${cmd.cooldownSec}s`,
+          ].join('\n')
+        );
+        return;
+      }
+
+      const counts = ALL_CATEGORIES.map((cat) => {
+        const len = commandRegistry.listByCategory(cat).length;
+        return `• *${cat}* — ${len} commands`;
+      }).join('\n');
+
+      await ctx.reply(
+        [
+          `*${ctx.config.botName} Help (${commandRegistry.count()} Commands)*`,
+          ``,
+          counts,
+          ``,
+          `Use \`${ctx.prefix}menu <category>\` to browse, \`${ctx.prefix}searchcmd <keyword>\` to search, or \`${ctx.prefix}help <command>\` for syntax.`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'searchcmd',
+    aliases: ['findcmd'],
+    category: 'General',
+    description: 'Search all registered commands by keyword',
+    usage: 'searchcmd <keyword>',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const q = ctx.rawArgs.trim().toLowerCase();
+      if (!q) {
+        await ctx.reply(`Usage: \`${ctx.prefix}searchcmd weather\``);
+        return;
+      }
+      const matches = commandRegistry
+        .listDefinitions()
+        .filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.description.toLowerCase().includes(q) ||
+            c.category.toLowerCase().includes(q)
+        )
+        .slice(0, 25);
+
+      if (matches.length === 0) {
+        await ctx.reply(`No commands matched "${q}".`);
+        return;
+      }
+
+      const lines = matches.map(
+        (c) => `• \`${ctx.prefix}${c.name}\` [${c.category}] — ${c.description}`
+      );
+      await ctx.reply(
+        `*Search Results for "${q}" (${matches.length} shown)*\n\n${lines.join('\n')}`
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'categories',
+    category: 'General',
+    description: 'List all command categories and counts',
+    usage: 'categories',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const lines = ALL_CATEGORIES.map(
+        (cat) => `• *${cat}*: ${commandRegistry.listByCategory(cat).length}`
+      );
+      await ctx.reply(
+        `*Command Categories (${commandRegistry.count()} total)*\n\n${lines.join('\n')}`
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'ping',
+    category: 'General',
+    description: 'Check live response latency',
+    usage: 'ping',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const deltaMs = Math.max(1, Date.now() - ctx.receivedAtMs);
+      await ctx.reply(
+        `*Pong!*\n• Response Latency: \`${deltaMs} ms\`\n• Engine: ${ctx.config.botName}`
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'alive',
+    category: 'General',
+    description: 'Verify bot availability and runtime summary',
+    usage: 'alive',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const state = ctx.getRuntimeState();
+      const waUptime = state.connectedAt
+        ? formatDuration(Date.now() - new Date(state.connectedAt).getTime())
+        : 'Connecting';
+      const memMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+      await ctx.reply(
+        [
+          `*${ctx.config.botName} is Active*`,
+          `• Developer: ${ctx.config.developer}`,
+          `• Session Uptime: ${waUptime}`,
+          `• Registered Commands: ${state.totalCommandsCount}`,
+          `• View-Once Auto: ${state.config.autoViewOnce ? 'Active' : 'Manual'}`,
+          `• Gemini AI: ${ctx.config.aiEnabled ? `Enabled (${ctx.config.aiModel})` : 'Disabled'}`,
+          `• Memory RSS: ${memMb} MB`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'info',
+    aliases: ['botinfo'],
+    category: 'General',
+    description: 'Display bot, environment, and platform specifications',
+    usage: 'info',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const memUsed = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
+      const totalMem = (os.totalmem() / 1024 / 1024 / 1024).toFixed(2);
+      await ctx.reply(
+        [
+          `*${ctx.config.botName} System Info*`,
+          `• Developer: ${ctx.config.developer}`,
+          `• Owner: ${ctx.config.ownerName}${ctx.config.ownerNumber ? ` (+${ctx.config.ownerNumber})` : ''}`,
+          `• Protocol: WhatsApp Multi-Device (Baileys)`,
+          `• Commands Loaded: ${commandRegistry.count()}`,
+          `• AI Provider: Google Gemini (${ctx.config.aiModel})`,
+          `• Node.js: ${process.version}`,
+          `• Host OS: ${os.platform()} (${os.arch()})`,
+          `• Heap Used: ${memUsed} MB / Host RAM: ${totalMem} GB`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'runtime',
+    aliases: ['uptime'],
+    category: 'General',
+    description: 'Show current bot session and server uptime',
+    usage: 'runtime',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const state = ctx.getRuntimeState();
+      const serverUptime = formatDuration(process.uptime() * 1000);
+      const sessionUptime = state.connectedAt
+        ? formatDuration(Date.now() - new Date(state.connectedAt).getTime())
+        : 'Not connected';
+      await ctx.reply(
+        [
+          `*Runtime Telemetry*`,
+          `• WhatsApp Session Uptime: ${sessionUptime}`,
+          `• Server Process Uptime: ${serverUptime}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'speed',
+    category: 'General',
+    description: 'Measure real event-loop and execution speed',
+    usage: 'speed',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const startNs = process.hrtime.bigint();
+      await new Promise((resolve) => setImmediate(resolve));
+      const loopMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+      const msgDeltaMs = Math.max(1, Date.now() - ctx.receivedAtMs);
+      await ctx.reply(
+        [
+          `*Speed Diagnostics*`,
+          `• Dispatch Latency: \`${msgDeltaMs} ms\``,
+          `• Event Loop Tick: \`${loopMs.toFixed(2)} ms\``,
+          `• CPU Cores: ${os.cpus().length}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'repo',
+    aliases: ['source'],
+    category: 'General',
+    description: 'View project repository and stack details',
+    usage: 'repo',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      await ctx.reply(
+        [
+          `*${ctx.config.botName} Repository*`,
+          `• Developer: ${ctx.config.developer}`,
+          `• Repository: ${ctx.config.repoUrl}`,
+          `• Stack: Node.js · Baileys MD · Google Gemini · Express · Socket.IO`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'status',
+    aliases: ['stats'],
+    category: 'General',
+    description: 'View live traffic counters and operational status',
+    usage: 'status',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const state = ctx.getRuntimeState();
+      await ctx.reply(
+        [
+          `*${ctx.config.botName} Live Status*`,
+          `• Connection: ${state.status.toUpperCase()}`,
+          `• Messages Received: ${state.stats.messagesReceived}`,
+          `• Messages Sent: ${state.stats.messagesSent}`,
+          `• Commands Executed: ${state.stats.commandsUsed}`,
+          `• AI Replies Sent: ${state.stats.aiReplies}`,
+          `• View-Once Recovered: ${state.stats.viewOnceRecovered}`,
+          `• Deleted Recovered: ${state.stats.deletedRecovered}`,
+          `• Known Chats: ${state.knownChatsCount}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'jid',
+    category: 'General',
+    description: 'Show the WhatsApp JID of the current chat and sender',
+    usage: 'jid',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      await ctx.reply(
+        [
+          `*WhatsApp Identifiers*`,
+          `• Chat JID: \`${ctx.chatJid}\``,
+          `• Sender JID: \`${ctx.senderJid}\``,
+          `• Phone Digits: \`+${ctx.senderPhone}\``,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'whoami',
+    category: 'General',
+    description: 'Display your sender profile and owner permission status',
+    usage: 'whoami',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      await ctx.reply(
+        [
+          `*Sender Identity*`,
+          `• Name: ${ctx.pushName}`,
+          `• Number: +${ctx.senderPhone}`,
+          `• Owner Privileges: ${ctx.isOwner ? 'Yes (Owner)' : 'Standard User'}`,
+          `• Chat Type: ${ctx.isGroup ? 'Group' : 'Direct Message'}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'ram',
+    category: 'General',
+    description: 'Check live Node.js process and host RAM usage',
+    usage: 'ram',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const mem = process.memoryUsage();
+      const freeMb = (os.freemem() / 1024 / 1024).toFixed(0);
+      const totalMb = (os.totalmem() / 1024 / 1024).toFixed(0);
+      await ctx.reply(
+        [
+          `*Memory Usage*`,
+          `• RSS: ${(mem.rss / 1024 / 1024).toFixed(1)} MB`,
+          `• Heap Used: ${(mem.heapUsed / 1024 / 1024).toFixed(1)} MB`,
+          `• Host Free / Total: ${freeMb} MB / ${totalMb} MB`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'cpu',
+    category: 'General',
+    description: 'Show CPU architecture, model, and load averages',
+    usage: 'cpu',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const cpus = os.cpus();
+      const load = os.loadavg().map((n) => n.toFixed(2)).join(', ');
+      await ctx.reply(
+        [
+          `*CPU Diagnostics*`,
+          `• Model: ${cpus[0]?.model || 'Unknown'}`,
+          `• Cores: ${cpus.length}`,
+          `• Load Avg (1m/5m/15m): ${load}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'nodever',
+    category: 'General',
+    description: 'Display Node.js runtime and V8 versions',
+    usage: 'nodever',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      await ctx.reply(
+        `Node.js: \`${process.version}\` · V8: \`${process.versions.v8}\` · OpenSSL: \`${process.versions.openssl}\``
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'pinghost',
+    category: 'General',
+    description: 'Measure DNS + TCP resolution time for a domain',
+    usage: 'pinghost <domain>',
+    ownerOnly: false,
+    cooldownSec: 4,
+    execute: async (ctx) => {
+      const domain = (ctx.args[0] || 'whatsapp.com')
+        .replace(/^https?:\/\//i, '')
+        .split('/')[0]
+        .trim();
+      const start = Date.now();
+      try {
+        const res = await dns.lookup(domain);
+        const ms = Date.now() - start;
+        await ctx.reply(
+          `Resolved \`${domain}\` -> \`${res.address}\` (IPv${res.family}) in \`${ms} ms\`.`
+        );
+      } catch (err) {
+        await ctx.reply(
+          `Failed to resolve ${domain}: ${err instanceof Error ? err.message : 'Error'}`
+        );
+      }
+    },
+  });
+
+  commandRegistry.register({
+    name: 'topcmds',
+    category: 'General',
+    description: 'Show the most frequently executed commands on this bot',
+    usage: 'topcmds',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const entries = Object.entries(ctx.getRuntimeState().stats.commandUsageByName)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12);
+      if (entries.length === 0) {
+        await ctx.reply('No commands have been recorded yet.');
+        return;
+      }
+      const lines = entries.map(
+        ([name, count], idx) => `${idx + 1}. \`${ctx.prefix}${name}\` — ${count} runs`
+      );
+      await ctx.reply(`*Top Commands*\n\n${lines.join('\n')}`);
+    },
+  });
+
+  commandRegistry.register({
+    name: 'prefixinfo',
+    category: 'General',
+    description: 'Display current active bot command prefix',
+    usage: 'prefixinfo',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      await ctx.reply(`Active command prefix is \`${ctx.prefix}\`. Example: \`${ctx.prefix}menu\``);
+    },
+  });
+
+  commandRegistry.register({
+    name: 'hostuptime',
+    category: 'General',
+    description: 'Display host operating system uptime',
+    usage: 'hostuptime',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      await ctx.reply(`Host OS Uptime: *${formatDuration(os.uptime() * 1000)}*`);
+    },
+  });
+}
