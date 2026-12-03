@@ -1,6 +1,48 @@
+import { spawn } from 'child_process';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { commandRegistry, type CommandContext } from '../commandRegistry.ts';
 
-const MAX_AUDIO_BYTES = 18 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+interface CachedAudioEntry {
+  id: string;
+  buffer: Buffer;
+  filename: string;
+  contentType: string;
+  createdAt: number;
+}
+
+const cachedAudioMap = new Map<string, CachedAudioEntry>();
+const MAX_CACHED_AUDIO = 25;
+
+export function putCachedAudio(
+  buffer: Buffer,
+  filename: string,
+  contentType = 'audio/mpeg'
+): string {
+  const id = crypto.randomBytes(8).toString('hex');
+  cachedAudioMap.set(id, {
+    id,
+    buffer,
+    filename: filename.replace(/[^\w\s.-]/g, '_'),
+    contentType,
+    createdAt: Date.now(),
+  });
+  while (cachedAudioMap.size > MAX_CACHED_AUDIO) {
+    const oldest = cachedAudioMap.keys().next().value;
+    if (oldest) cachedAudioMap.delete(oldest);
+  }
+  return id;
+}
+
+export function getCachedAudio(id: string): CachedAudioEntry | null {
+  return cachedAudioMap.get(id) || null;
+}
 
 function isBlockedPrivateHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
@@ -30,15 +72,20 @@ function isBlockedPrivateHost(hostname: string): boolean {
   return false;
 }
 
-async function fetchJsonSafe<T>(url: string, timeoutMs = 9000): Promise<T> {
+async function fetchJsonSafe<T>(
+  url: string,
+  timeoutMs = 9000,
+  extraHeaders?: Record<string, string>
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'MARISEL-X-ULTRA/2.0',
+        'User-Agent': BROWSER_UA,
         Accept: 'application/json',
+        ...(extraHeaders || {}),
       },
     });
     if (!res.ok) {
@@ -53,7 +100,8 @@ async function fetchJsonSafe<T>(url: string, timeoutMs = 9000): Promise<T> {
 async function downloadBufferWithLimit(
   url: string,
   maxBytes = MAX_AUDIO_BYTES,
-  timeoutMs = 20000
+  timeoutMs = 24000,
+  extraHeaders?: Record<string, string>
 ): Promise<{ buffer: Buffer; contentType: string }> {
   const parsed = new URL(url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -69,22 +117,25 @@ async function downloadBufferWithLimit(
     const res = await fetch(parsed.toString(), {
       signal: controller.signal,
       redirect: 'follow',
-      headers: { 'User-Agent': 'MARISEL-X-ULTRA/2.0' },
+      headers: {
+        'User-Agent': BROWSER_UA,
+        ...(extraHeaders || {}),
+      },
     });
     if (!res.ok) {
       throw new Error(`Media download returned HTTP ${res.status}`);
     }
     const contentLength = Number(res.headers.get('content-length') || 0);
     if (contentLength > maxBytes) {
-      throw new Error('Audio track exceeds 18 MB WhatsApp transfer limit.');
+      throw new Error('Audio track exceeds 24 MB WhatsApp transfer limit.');
     }
     const arr = await res.arrayBuffer();
     const buf = Buffer.from(arr);
-    if (buf.length === 0) {
-      throw new Error('Downloaded audio stream was empty.');
+    if (buf.length < 2048) {
+      throw new Error('Downloaded audio stream was empty or incomplete.');
     }
     if (buf.length > maxBytes) {
-      throw new Error('Audio track exceeds 18 MB WhatsApp transfer limit.');
+      throw new Error('Audio track exceeds 24 MB WhatsApp transfer limit.');
     }
     return {
       buffer: buf,
@@ -95,164 +146,635 @@ async function downloadBufferWithLimit(
   }
 }
 
-function formatSec(sec: number | undefined): string {
+async function downloadCoverBuffer(coverUrl?: string): Promise<Buffer | undefined> {
+  if (!coverUrl || !/^https?:\/\//i.test(coverUrl)) return undefined;
+  try {
+    const parsed = new URL(coverUrl);
+    if (isBlockedPrivateHost(parsed.hostname)) return undefined;
+    const res = await fetch(parsed.toString(), {
+      signal: AbortSignal.timeout(7000),
+      headers: { 'User-Agent': BROWSER_UA },
+    });
+    if (!res.ok) return undefined;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 500 || buf.length > 5 * 1024 * 1024) return undefined;
+    return buf;
+  } catch {
+    return undefined;
+  }
+}
+
+async function transcodeToMp3WithFfmpeg(
+  inputUrl: string,
+  extraHeaders?: Record<string, string>
+): Promise<Buffer> {
+  const parsed = new URL(inputUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Unsupported media protocol');
+  }
+  if (isBlockedPrivateHost(parsed.hostname)) {
+    throw new Error('Blocked private host');
+  }
+
+  const outPath = path.join(
+    os.tmpdir(),
+    `mx_audio_${Date.now()}_${crypto.randomBytes(5).toString('hex')}.mp3`
+  );
+
+  const headerLines: string[] = [`User-Agent: ${BROWSER_UA}`];
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headerLines.push(`${k}: ${v}`);
+    }
+  }
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const args = [
+        '-y',
+        '-loglevel',
+        'error',
+        '-headers',
+        headerLines.join('\r\n') + '\r\n',
+        '-i',
+        parsed.toString(),
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '128k',
+        '-ar',
+        '44100',
+        '-f',
+        'mp3',
+        outPath,
+      ];
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      const killTimer = setTimeout(() => {
+        proc.kill('SIGKILL');
+        reject(new Error('Audio transcode timed out'));
+      }, 38000);
+
+      proc.stderr.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+
+      proc.on('error', (err) => {
+        clearTimeout(killTimer);
+        reject(err);
+      });
+
+      proc.on('close', (code) => {
+        clearTimeout(killTimer);
+        if (code === 0 && fs.existsSync(outPath)) {
+          resolve();
+        } else {
+          reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(0, 180)}`));
+        }
+      });
+    });
+
+    const buf = fs.readFileSync(outPath);
+    if (buf.length < 8000) {
+      throw new Error('Transcoded MP3 output was too small.');
+    }
+    if (buf.length > MAX_AUDIO_BYTES) {
+      throw new Error('Audio exceeds 24 MB WhatsApp transfer cap.');
+    }
+    return buf;
+  } finally {
+    try {
+      if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+}
+
+export function formatSec(sec: number | undefined): string {
   if (!sec || !Number.isFinite(sec)) return 'N/A';
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-interface ResolvedAudioTrack {
+interface CanonicalMeta {
   title: string;
   artist: string;
   album?: string;
   durationSec?: number;
   coverUrl?: string;
-  downloadUrl: string;
   externalUrl?: string;
-  mimetype: string;
-  ext: 'mp3' | 'm4a';
+  previewUrl?: string;
+}
+
+interface ResolvedAudioCandidate {
+  title: string;
+  artist: string;
+  album?: string;
+  durationSec?: number;
+  coverUrl?: string;
+  externalUrl?: string;
   sourceLabel: string;
   isFullTrack: boolean;
+  score: number;
+  fetchMp3Buffer: () => Promise<Buffer>;
 }
 
-async function searchAudiusTracks(query: string): Promise<ResolvedAudioTrack[]> {
-  const data = await fetchJsonSafe<{
-    data?: Array<{
-      id: string;
-      title: string;
-      duration?: number;
-      is_streamable?: boolean;
-      permalink?: string;
-      artwork?: { '480x480'?: string; '150x150'?: string };
-      user?: { name?: string };
-    }>;
-  }>(
-    `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=MARISEL_X_ULTRA`,
-    8000
-  );
+const PENALTY_TERMS = [
+  'remix',
+  'cover',
+  'slowed',
+  'reverb',
+  'nightcore',
+  '8d audio',
+  'mashup',
+  'karaoke',
+  'instrumental',
+  'sped up',
+  'ringtone',
+  'parody',
+  'reaction',
+  'tutorial',
+  'piano cover',
+  'guitar cover',
+  'bass boosted',
+];
 
-  return (data.data || [])
-    .filter((t) => t.id && t.title && t.is_streamable !== false && (!t.duration || t.duration <= 600))
-    .slice(0, 5)
-    .map((t) => ({
-      title: t.title,
-      artist: t.user?.name || 'Audius Artist',
-      durationSec: t.duration,
-      coverUrl: t.artwork?.['480x480'] || t.artwork?.['150x150'],
-      downloadUrl: `https://api.audius.co/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=MARISEL_X_ULTRA`,
-      externalUrl: t.permalink ? `https://audius.co${t.permalink}` : undefined,
-      mimetype: 'audio/mpeg',
-      ext: 'mp3',
-      sourceLabel: 'Audius Full-Track MP3',
-      isFullTrack: true,
-    }));
-}
-
-async function searchDeezerTracks(query: string): Promise<ResolvedAudioTrack[]> {
-  const data = await fetchJsonSafe<{
-    data?: Array<{
-      id: number;
-      title: string;
-      duration?: number;
-      preview?: string;
-      link?: string;
-      artist?: { name?: string };
-      album?: { title?: string; cover_big?: string; cover_medium?: string };
-    }>;
-  }>(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=5`, 8000);
-
-  return (data.data || [])
-    .filter((t) => Boolean(t.preview))
-    .map((t) => ({
-      title: t.title,
-      artist: t.artist?.name || 'Unknown Artist',
-      album: t.album?.title,
-      durationSec: t.duration,
-      coverUrl: t.album?.cover_big || t.album?.cover_medium,
-      downloadUrl: t.preview as string,
-      externalUrl: t.link,
-      mimetype: 'audio/mpeg',
-      ext: 'mp3',
-      sourceLabel: 'Deezer HQ MP3',
-      isFullTrack: false,
-    }));
-}
-
-async function searchItunesTracks(query: string): Promise<ResolvedAudioTrack[]> {
-  const data = await fetchJsonSafe<{
-    results?: Array<{
-      trackName?: string;
-      artistName?: string;
-      collectionName?: string;
-      trackTimeMillis?: number;
-      previewUrl?: string;
-      artworkUrl100?: string;
-      trackViewUrl?: string;
-    }>;
-  }>(
-    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=5`,
-    8000
-  );
-
-  return (data.results || [])
-    .filter((r) => Boolean(r.previewUrl && r.trackName))
-    .map((r) => ({
-      title: r.trackName || 'Unknown Track',
-      artist: r.artistName || 'Unknown Artist',
-      album: r.collectionName,
-      durationSec: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : undefined,
-      coverUrl: r.artworkUrl100?.replace('100x100bb', '600x600bb'),
-      downloadUrl: r.previewUrl as string,
-      externalUrl: r.trackViewUrl,
-      mimetype: 'audio/mp4',
-      ext: 'm4a',
-      sourceLabel: 'Apple iTunes Audio',
-      isFullTrack: false,
-    }));
-}
-
-function queryMatchesTrack(query: string, track: ResolvedAudioTrack): boolean {
-  const tokens = query
+function tokenize(text: string): string[] {
+  return text
     .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3);
-  if (tokens.length === 0) return true;
-  const haystack = `${track.title} ${track.artist}`.toLowerCase();
-  const hits = tokens.filter((t) => haystack.includes(t)).length;
-  return hits >= Math.ceil(tokens.length * 0.6);
+    .filter((w) => w.length >= 2 && !['the', 'and', 'feat', 'ft', 'official', 'audio', 'video'].includes(w));
 }
 
-async function dispatchMusicTrack(
+function scoreMatch(
+  query: string,
+  canonical: CanonicalMeta | null,
+  candidateTitle: string,
+  candidateArtist: string,
+  candidateDurationSec?: number
+): number {
+  const qLower = query.toLowerCase();
+  const hay = `${candidateTitle} ${candidateArtist}`.toLowerCase();
+  const qTokens = tokenize(query);
+  const cTokens = canonical ? tokenize(`${canonical.title} ${canonical.artist}`) : [];
+  const allTokens = Array.from(new Set([...qTokens, ...cTokens]));
+
+  let score = 0;
+  let tokenHits = 0;
+  for (const tok of allTokens) {
+    if (hay.includes(tok)) {
+      tokenHits += 1;
+      score += 14;
+    }
+  }
+  if (allTokens.length > 0 && tokenHits === 0) {
+    score -= 80;
+  }
+  if (canonical && candidateTitle.toLowerCase().includes(canonical.title.toLowerCase().slice(0, 14))) {
+    score += 22;
+  }
+  if (/\b(official\s*audio|official\s*music\s*video|official\s*lyric|hq|topic)\b/i.test(candidateTitle)) {
+    score += 12;
+  }
+  for (const pTerm of PENALTY_TERMS) {
+    if (candidateTitle.toLowerCase().includes(pTerm) && !qLower.includes(pTerm)) {
+      score -= 32;
+    }
+  }
+  if (canonical?.durationSec && candidateDurationSec && candidateDurationSec > 0) {
+    const diff = Math.abs(canonical.durationSec - candidateDurationSec);
+    if (diff <= 12) score += 28;
+    else if (diff <= 25) score += 15;
+    else if (diff > 90) score -= 24;
+  }
+  if (candidateDurationSec && candidateDurationSec < 55) {
+    score -= 35;
+  }
+  return score;
+}
+
+async function fetchCanonicalTrackMetadata(query: string): Promise<CanonicalMeta[]> {
+  const [itunesRes, deezerRes] = await Promise.allSettled([
+    fetchJsonSafe<{
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        collectionName?: string;
+        trackTimeMillis?: number;
+        previewUrl?: string;
+        artworkUrl100?: string;
+        trackViewUrl?: string;
+      }>;
+    }>(`https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&entity=song&limit=6`, 6500),
+    fetchJsonSafe<{
+      data?: Array<{
+        title?: string;
+        duration?: number;
+        preview?: string;
+        link?: string;
+        artist?: { name?: string };
+        album?: { title?: string; cover_big?: string; cover_medium?: string };
+      }>;
+    }>(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=6`, 6000),
+  ]);
+
+  const list: CanonicalMeta[] = [];
+  if (itunesRes.status === 'fulfilled') {
+    for (const r of itunesRes.value.results || []) {
+      if (!r.trackName) continue;
+      list.push({
+        title: r.trackName,
+        artist: r.artistName || 'Unknown Artist',
+        album: r.collectionName,
+        durationSec: r.trackTimeMillis ? Math.round(r.trackTimeMillis / 1000) : undefined,
+        coverUrl: r.artworkUrl100?.replace('100x100bb', '600x600bb'),
+        externalUrl: r.trackViewUrl,
+        previewUrl: r.previewUrl,
+      });
+    }
+  }
+  if (deezerRes.status === 'fulfilled') {
+    for (const d of deezerRes.value.data || []) {
+      if (!d.title) continue;
+      list.push({
+        title: d.title,
+        artist: d.artist?.name || 'Unknown Artist',
+        album: d.album?.title,
+        durationSec: d.duration,
+        coverUrl: d.album?.cover_big || d.album?.cover_medium,
+        externalUrl: d.link,
+        previewUrl: d.preview,
+      });
+    }
+  }
+  return list;
+}
+
+// =========================================================================
+// Source 1: Bilibili Full Audio Engine (Cached buvid3 + DASH playurl)
+// =========================================================================
+let cachedBiliCookie = '';
+let cachedBiliAt = 0;
+
+async function getBilibiliCookie(): Promise<string> {
+  if (cachedBiliCookie && Date.now() - cachedBiliAt < 30 * 60 * 1000) {
+    return cachedBiliCookie;
+  }
+  try {
+    const res = await fetch('https://www.bilibili.com/', {
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: AbortSignal.timeout(6000),
+    });
+    const rawSetCookie = (res.headers as any).getSetCookie?.() || [];
+    const cookies = (Array.isArray(rawSetCookie) ? rawSetCookie : [res.headers.get('set-cookie') || ''])
+      .map((c: string) => c.split(';')[0].trim())
+      .filter(Boolean);
+    if (cookies.length > 0) {
+      cachedBiliCookie = cookies.join('; ');
+      cachedBiliAt = Date.now();
+    }
+  } catch {
+    // Continue even without cookie
+  }
+  return cachedBiliCookie;
+}
+
+function parseBiliDuration(durStr?: string): number | undefined {
+  if (!durStr) return undefined;
+  const parts = durStr.split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return undefined;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return undefined;
+}
+
+async function searchBilibiliCandidates(
+  query: string,
+  canonical: CanonicalMeta | null
+): Promise<ResolvedAudioCandidate[]> {
+  try {
+    const cookie = await getBilibiliCookie();
+    const searchTerm = canonical ? `${canonical.artist} ${canonical.title}` : query;
+    const headers: Record<string, string> = {
+      Referer: 'https://www.bilibili.com/',
+      'User-Agent': BROWSER_UA,
+      ...(cookie ? { Cookie: cookie } : {}),
+    };
+    const res = await fetchJsonSafe<{
+      code?: number;
+      data?: {
+        result?: Array<{
+          bvid?: string;
+          title?: string;
+          author?: string;
+          duration?: string;
+          pic?: string;
+          arcurl?: string;
+        }>;
+      };
+    }>(
+      `https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword=${encodeURIComponent(searchTerm)}&page_size=8`,
+      7500,
+      headers
+    );
+
+    const rows = res.data?.result || [];
+    const candidates: ResolvedAudioCandidate[] = [];
+    for (const r of rows) {
+      if (!r.bvid || !r.title) continue;
+      const cleanTitle = r.title.replace(/<[^>]+>/g, '').trim();
+      const durSec = parseBiliDuration(r.duration);
+      if (durSec && durSec > 900) continue; // Skip >15 min mixes/compilations
+      const score = scoreMatch(query, canonical, cleanTitle, r.author || '', durSec);
+      if (score < 8) continue;
+
+      const cover = r.pic
+        ? r.pic.startsWith('//')
+          ? `https:${r.pic}`
+          : r.pic
+        : undefined;
+
+      candidates.push({
+        title: canonical?.title || cleanTitle,
+        artist: canonical?.artist || r.author || 'Music Master',
+        album: canonical?.album,
+        durationSec: canonical?.durationSec || durSec,
+        coverUrl: canonical?.coverUrl || cover,
+        externalUrl: canonical?.externalUrl || r.arcurl || `https://www.bilibili.com/video/${r.bvid}`,
+        sourceLabel: 'Full-Length Master Audio',
+        isFullTrack: true,
+        score: score + 10,
+        fetchMp3Buffer: async () => {
+          const c = await getBilibiliCookie();
+          const h: Record<string, string> = {
+            Referer: `https://www.bilibili.com/video/${r.bvid}`,
+            'User-Agent': BROWSER_UA,
+            ...(c ? { Cookie: c } : {}),
+          };
+          const viewRes = await fetchJsonSafe<{
+            data?: { cid?: number; pages?: Array<{ cid?: number }> };
+          }>(`https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(r.bvid!)}`, 7000, h);
+          const cid = viewRes.data?.cid || viewRes.data?.pages?.[0]?.cid;
+          if (!cid) throw new Error('Bilibili track CID missing');
+
+          const playRes = await fetchJsonSafe<{
+            data?: {
+              dash?: {
+                audio?: Array<{ baseUrl?: string; backupUrl?: string[] }>;
+              };
+              durl?: Array<{ url?: string }>;
+            };
+          }>(
+            `https://api.bilibili.com/x/player/playurl?bvid=${encodeURIComponent(r.bvid!)}&cid=${cid}&fnval=16&qn=64`,
+            7000,
+            h
+          );
+          const audioStreamUrl =
+            playRes.data?.dash?.audio?.[0]?.baseUrl ||
+            playRes.data?.dash?.audio?.[0]?.backupUrl?.[0] ||
+            playRes.data?.durl?.[0]?.url;
+          if (!audioStreamUrl) throw new Error('No Bilibili DASH audio stream found');
+
+          return transcodeToMp3WithFfmpeg(audioStreamUrl, {
+            Referer: `https://www.bilibili.com/video/${r.bvid}`,
+          });
+        },
+      });
+    }
+    return candidates;
+  } catch {
+    return [];
+  }
+}
+
+// =========================================================================
+// Source 2: SoundCloud v2 API (Dynamic client_id + progressive/hls unencrypted)
+// =========================================================================
+let cachedScClientId = '';
+let cachedScAt = 0;
+
+async function getSoundCloudClientId(): Promise<string> {
+  if (cachedScClientId && Date.now() - cachedScAt < 60 * 60 * 1000) {
+    return cachedScClientId;
+  }
+  const pageHtml = await fetch('https://soundcloud.com/', {
+    headers: { 'User-Agent': BROWSER_UA },
+    signal: AbortSignal.timeout(7000),
+  }).then((r) => r.text());
+
+  const scripts = [...pageHtml.matchAll(/<script[^>]+src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
+    .map((m) => m[1])
+    .reverse();
+
+  for (const jsUrl of scripts.slice(0, 6)) {
+    try {
+      const jsText = await fetch(jsUrl, {
+        headers: { 'User-Agent': BROWSER_UA },
+        signal: AbortSignal.timeout(6000),
+      }).then((r) => r.text());
+      const m = /client_id:"([a-zA-Z0-9]{20,40})"/.exec(jsText);
+      if (m?.[1]) {
+        cachedScClientId = m[1];
+        cachedScAt = Date.now();
+        return cachedScClientId;
+      }
+    } catch {
+      // Try next script asset
+    }
+  }
+  throw new Error('Could not resolve SoundCloud client ID');
+}
+
+async function searchSoundCloudCandidates(
+  query: string,
+  canonical: CanonicalMeta | null
+): Promise<ResolvedAudioCandidate[]> {
+  try {
+    const clientId = await getSoundCloudClientId();
+    const searchTerm = canonical ? `${canonical.artist} ${canonical.title}` : query;
+    const data = await fetchJsonSafe<{
+      collection?: Array<{
+        id?: number;
+        title?: string;
+        duration?: number;
+        snipped?: boolean;
+        permalink_url?: string;
+        artwork_url?: string;
+        user?: { username?: string };
+        media?: {
+          transcodings?: Array<{
+            url?: string;
+            snipped?: boolean;
+            format?: { protocol?: string; mime_type?: string };
+          }>;
+        };
+      }>;
+    }>(
+      `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(searchTerm)}&client_id=${encodeURIComponent(clientId)}&limit=18`,
+      7500
+    );
+
+    const out: ResolvedAudioCandidate[] = [];
+    for (const t of data.collection || []) {
+      if (!t.title || t.snipped) continue;
+      const transcodings = (t.media?.transcodings || []).filter(
+        (tr) =>
+          !tr.snipped &&
+          tr.url &&
+          (tr.format?.protocol === 'progressive' || tr.format?.protocol === 'hls')
+      );
+      if (transcodings.length === 0) continue;
+
+      const progressive = transcodings.find((tr) => tr.format?.protocol === 'progressive');
+      const chosen = progressive || transcodings[0];
+      const durSec = t.duration ? Math.round(t.duration / 1000) : undefined;
+      if (durSec && durSec > 900) continue;
+
+      const artist = t.user?.username || canonical?.artist || 'Artist';
+      const score = scoreMatch(query, canonical, t.title, artist, durSec);
+      if (score < 10) continue;
+
+      const highArt = t.artwork_url ? t.artwork_url.replace('-large.', '-t500x500.') : undefined;
+      out.push({
+        title: canonical?.title || t.title,
+        artist: canonical?.artist || artist,
+        album: canonical?.album,
+        durationSec: durSec || canonical?.durationSec,
+        coverUrl: canonical?.coverUrl || highArt,
+        externalUrl: t.permalink_url || canonical?.externalUrl,
+        sourceLabel: 'SoundCloud Full Master',
+        isFullTrack: true,
+        score: score + 6,
+        fetchMp3Buffer: async () => {
+          const cid = await getSoundCloudClientId();
+          const sep = chosen.url!.includes('?') ? '&' : '?';
+          const resolved = await fetchJsonSafe<{ url?: string }>(
+            `${chosen.url}${sep}client_id=${encodeURIComponent(cid)}`,
+            7000
+          );
+          if (!resolved.url) throw new Error('SoundCloud stream URL unavailable');
+          if (chosen.format?.protocol === 'progressive') {
+            const dl = await downloadBufferWithLimit(resolved.url);
+            return dl.buffer;
+          }
+          return transcodeToMp3WithFfmpeg(resolved.url);
+        },
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+// =========================================================================
+// Source 3: Audius Strict Full MP3 Search
+// =========================================================================
+async function searchAudiusCandidates(
+  query: string,
+  canonical: CanonicalMeta | null
+): Promise<ResolvedAudioCandidate[]> {
+  try {
+    const data = await fetchJsonSafe<{
+      data?: Array<{
+        id: string;
+        title: string;
+        duration?: number;
+        is_streamable?: boolean;
+        permalink?: string;
+        artwork?: { '480x480'?: string; '150x150'?: string };
+        user?: { name?: string };
+      }>;
+    }>(
+      `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=MARISEL_X_ULTRA&limit=10`,
+      7500
+    );
+
+    const list: ResolvedAudioCandidate[] = [];
+    for (const t of data.data || []) {
+      if (!t.id || !t.title || t.is_streamable === false) continue;
+      if (t.duration && t.duration > 720) continue;
+      const artist = t.user?.name || 'Audius Artist';
+      const score = scoreMatch(query, canonical, t.title, artist, t.duration);
+      if (score < 16) continue;
+      const streamUrl = `https://api.audius.co/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=MARISEL_X_ULTRA`;
+      list.push({
+        title: t.title,
+        artist,
+        durationSec: t.duration,
+        coverUrl: t.artwork?.['480x480'] || t.artwork?.['150x150'] || canonical?.coverUrl,
+        externalUrl: t.permalink ? `https://audius.co${t.permalink}` : undefined,
+        sourceLabel: 'Audius Full-Track MP3',
+        isFullTrack: true,
+        score,
+        fetchMp3Buffer: async () => (await downloadBufferWithLimit(streamUrl)).buffer,
+      });
+    }
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveAndDispatchTrack(
   ctx: CommandContext,
-  track: ResolvedAudioTrack
+  candidate: ResolvedAudioCandidate
 ): Promise<void> {
-  const { buffer, contentType } = await downloadBufferWithLimit(track.downloadUrl);
-  const safeFile = `${track.artist} - ${track.title}`
+  const [mp3Buffer, coverBuffer] = await Promise.all([
+    candidate.fetchMp3Buffer(),
+    downloadCoverBuffer(candidate.coverUrl),
+  ]);
+
+  const safeFile = `${candidate.artist} - ${candidate.title}`
     .replace(/[^a-zA-Z0-9._ -]/g, '')
-    .slice(0, 60)
-    .trim();
+    .slice(0, 64)
+    .trim() || 'marisel-track';
+
+  const audioId = putCachedAudio(mp3Buffer, `${safeFile}.mp3`, 'audio/mpeg');
+  const streamPath = `/api/media/cached-audio/${audioId}`;
+  const downloadPath = `/api/media/cached-audio/${audioId}?download=1`;
+
+  ctx.attachMedia?.({
+    type: 'audio',
+    url: streamPath,
+    downloadUrl: downloadPath,
+    title: candidate.title,
+    artist: candidate.artist,
+    album: candidate.album,
+    coverUrl: candidate.coverUrl,
+    durationSec: candidate.durationSec,
+    isFullTrack: candidate.isFullTrack,
+    source: candidate.sourceLabel,
+  });
 
   const summary = [
-    `*🎵 ${track.title}*`,
-    `• Artist: ${track.artist}`,
-    ...(track.album ? [`• Album: ${track.album}`] : []),
-    `• Duration: ${formatSec(track.durationSec)}`,
-    `• Format: ${track.ext.toUpperCase()} (${(buffer.length / 1024).toFixed(1)} KB)`,
-    `• Source: ${track.sourceLabel}`,
-    ...(track.externalUrl ? [`• Link: ${track.externalUrl}`] : []),
+    `*🎵 ${candidate.title}*`,
+    `• Artist: ${candidate.artist}`,
+    ...(candidate.album ? [`• Album: ${candidate.album}`] : []),
+    `• Duration: ${formatSec(candidate.durationSec)}`,
+    `• Audio: MP3 128kbps (${(mp3Buffer.length / (1024 * 1024)).toFixed(2)} MB)`,
+    `• Track Type: ${candidate.isFullTrack ? 'Full-Length Song' : '30s Radio Preview'} (${candidate.sourceLabel})`,
+    ...(candidate.externalUrl ? [`• Reference: ${candidate.externalUrl}`] : []),
   ].join('\n');
 
   if (ctx.chatJid === 'dashboard@local') {
-    await ctx.reply(`${summary}\n• Stream URL: ${track.downloadUrl}`);
+    await ctx.reply(summary);
     return;
   }
 
-  if (track.coverUrl) {
+  // WhatsApp Delivery: First send artwork card caption, then full MP3 with embedded externalAdReply cover & native Play/Pause/Continue controls
+  if (coverBuffer || candidate.coverUrl) {
     await ctx
       .sendToChat(
         ctx.chatJid,
-        { image: { url: track.coverUrl }, caption: summary },
+        {
+          image: coverBuffer ? coverBuffer : { url: candidate.coverUrl! },
+          caption: summary,
+        },
         ctx.msg
       )
       .catch(async () => {
@@ -265,38 +787,147 @@ async function dispatchMusicTrack(
   await ctx.sendToChat(
     ctx.chatJid,
     {
-      audio: buffer,
-      mimetype: contentType.startsWith('audio/') ? contentType : track.mimetype,
-      fileName: `${safeFile || 'track'}.${track.ext}`,
+      audio: mp3Buffer,
+      mimetype: 'audio/mpeg',
+      fileName: `${safeFile}.mp3`,
       ptt: false,
-    },
+      contextInfo: {
+        externalAdReply: {
+          title: candidate.title,
+          body: `${candidate.artist} · ${formatSec(candidate.durationSec)}`,
+          mediaType: 2,
+          renderLargerThumbnail: true,
+          ...(coverBuffer ? { thumbnail: coverBuffer } : {}),
+          ...(candidate.coverUrl ? { thumbnailUrl: candidate.coverUrl } : {}),
+          sourceUrl: candidate.externalUrl || candidate.coverUrl || ctx.config.repoUrl,
+        },
+      },
+    } as any,
     ctx.msg
   );
+}
+
+// Catalog helper for /api/media/search-music
+export async function searchEnhancedCatalogTracks(query: string): Promise<Array<{
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  genre: string;
+  durationSec: number;
+  coverUrl: string;
+  streamUrl: string;
+  downloadUrl: string;
+  year: string;
+  isFullTrack: boolean;
+  source: string;
+}>> {
+  const canonicals = await fetchCanonicalTrackMetadata(query).catch(() => [] as CanonicalMeta[]);
+  const primary = canonicals[0] || null;
+  const [bili, sc, audius] = await Promise.all([
+    searchBilibiliCandidates(query, primary),
+    searchSoundCloudCandidates(query, primary),
+    searchAudiusCandidates(query, primary),
+  ]);
+
+  const ranked = [...sc, ...bili, ...audius].sort((a, b) => b.score - a.score);
+  const out: Array<any> = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < ranked.length && out.length < 12; i++) {
+    const item = ranked[i];
+    const key = `${item.artist.toLowerCase()}::${item.title.toLowerCase()}::${item.sourceLabel}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: `full_${i}_${Date.now()}`,
+      title: item.title,
+      artist: item.artist,
+      album: item.album || 'Full Master',
+      genre: 'Global Music',
+      durationSec: item.durationSec || 210,
+      coverUrl: item.coverUrl || '/src/assets/images/music_studio_cover.jpg',
+      streamUrl: `/api/media/play-query?q=${encodeURIComponent(`${item.artist} ${item.title}`)}`,
+      downloadUrl: `/api/media/play-query?q=${encodeURIComponent(`${item.artist} ${item.title}`)}&download=1`,
+      year: '2025',
+      isFullTrack: true,
+      source: item.sourceLabel,
+    });
+  }
+  return out;
+}
+
+export async function resolveBestFullTrackForApi(query: string): Promise<{
+  id: string;
+  buffer: Buffer;
+  filename: string;
+  title: string;
+  artist: string;
+  coverUrl?: string;
+  durationSec?: number;
+}> {
+  const canonicals = await fetchCanonicalTrackMetadata(query).catch(() => [] as CanonicalMeta[]);
+  const primary = canonicals[0] || null;
+  const [sc, bili, audius] = await Promise.all([
+    searchSoundCloudCandidates(query, primary),
+    searchBilibiliCandidates(query, primary),
+    searchAudiusCandidates(query, primary),
+  ]);
+  const ranked = [...sc, ...bili, ...audius].sort((a, b) => b.score - a.score);
+  for (const cand of ranked.slice(0, 5)) {
+    try {
+      const buf = await cand.fetchMp3Buffer();
+      const safeFile = `${cand.artist} - ${cand.title}`.replace(/[^a-zA-Z0-9._ -]/g, '').slice(0, 64).trim() || 'track';
+      const id = putCachedAudio(buf, `${safeFile}.mp3`, 'audio/mpeg');
+      return {
+        id,
+        buffer: buf,
+        filename: `${safeFile}.mp3`,
+        title: cand.title,
+        artist: cand.artist,
+        coverUrl: cand.coverUrl,
+        durationSec: cand.durationSec,
+      };
+    } catch {
+      // Try next candidate
+    }
+  }
+  throw new Error(`Unable to resolve full audio track for "${query}".`);
 }
 
 export function registerMusicCommands(): void {
   commandRegistry.register({
     name: 'play',
-    aliases: ['song', 'music', 'mp3', 'yta'],
+    aliases: ['song', 'music', 'mp3', 'yta', 'playaudio'],
     category: 'Music & Media',
-    description: 'Search and download music MP3 audio directly into WhatsApp chat',
-    usage: 'play <song name or audio URL>',
+    description: 'Download & play any full-length song with cover art and native Play/Pause controls',
+    usage: 'play <song name or artist - title>',
     ownerOnly: false,
     cooldownSec: 4,
     execute: async (ctx) => {
       const query = ctx.rawArgs.trim();
       if (!query) {
         await ctx.reply(
-          `Usage: \`${ctx.prefix}play Alan Walker Faded\`\nOr pass a direct MP3 URL: \`${ctx.prefix}play https://...\``
+          `Usage: \`${ctx.prefix}play The Weeknd Blinding Lights\`\nOr pass a direct MP3 URL: \`${ctx.prefix}play https://...\``
         );
         return;
       }
 
       if (/^https?:\/\//i.test(query)) {
         const { buffer, contentType } = await downloadBufferWithLimit(query);
+        const audioId = putCachedAudio(buffer, 'direct-track.mp3', contentType);
+        ctx.attachMedia?.({
+          type: 'audio',
+          url: `/api/media/cached-audio/${audioId}`,
+          downloadUrl: `/api/media/cached-audio/${audioId}?download=1`,
+          title: 'Direct Audio Stream',
+          artist: 'External URL',
+          isFullTrack: true,
+          source: 'Direct URL',
+        });
         if (ctx.chatJid === 'dashboard@local') {
           await ctx.reply(
-            `Audio URL verified and downloaded (${(buffer.length / 1024).toFixed(1)} KB, ${contentType}). Ready for WhatsApp dispatch.`
+            `Audio URL verified and buffered (${(buffer.length / 1024).toFixed(1)} KB, ${contentType}). Use player controls below.`
           );
           return;
         }
@@ -313,44 +944,53 @@ export function registerMusicCommands(): void {
         return;
       }
 
-      const [audiusList, deezerList, itunesList] = await Promise.all([
-        searchAudiusTracks(query).catch(() => [] as ResolvedAudioTrack[]),
-        searchDeezerTracks(query).catch(() => [] as ResolvedAudioTrack[]),
-        searchItunesTracks(query).catch(() => [] as ResolvedAudioTrack[]),
+      const canonicals = await fetchCanonicalTrackMetadata(query).catch(() => [] as CanonicalMeta[]);
+      const primaryCanonical = canonicals[0] || null;
+
+      const [scList, biliList, audiusList] = await Promise.all([
+        searchSoundCloudCandidates(query, primaryCanonical),
+        searchBilibiliCandidates(query, primaryCanonical),
+        searchAudiusCandidates(query, primaryCanonical),
       ]);
 
-      const exactAudius = audiusList.find((t) => queryMatchesTrack(query, t));
-      const exactDeezer = deezerList.find((t) => queryMatchesTrack(query, t));
-      const candidates = [
-        ...(exactAudius ? [exactAudius] : []),
-        ...(exactDeezer ? [exactDeezer] : []),
-        ...deezerList,
-        ...itunesList,
-        ...audiusList,
-      ];
+      const ranked = [...scList, ...biliList, ...audiusList].sort((a, b) => b.score - a.score);
 
-      if (candidates.length === 0) {
-        await ctx.reply(`No downloadable audio found for "${query}". Try including the artist name.`);
+      for (const candidate of ranked.slice(0, 6)) {
+        try {
+          await resolveAndDispatchTrack(ctx, candidate);
+          return;
+        } catch {
+          // Try next full-track master
+        }
+      }
+
+      // Strictly last-resort fallback ONLY if full-track sources cannot resolve
+      const previewMeta = canonicals.find((c) => Boolean(c.previewUrl));
+      if (previewMeta?.previewUrl) {
+        const previewCandidate: ResolvedAudioCandidate = {
+          title: previewMeta.title,
+          artist: previewMeta.artist,
+          album: previewMeta.album,
+          durationSec: 30,
+          coverUrl: previewMeta.coverUrl,
+          externalUrl: previewMeta.externalUrl,
+          sourceLabel: 'Catalog Preview Fallback (30s)',
+          isFullTrack: false,
+          score: 1,
+          fetchMp3Buffer: async () => transcodeToMp3WithFfmpeg(previewMeta.previewUrl!),
+        };
+        await resolveAndDispatchTrack(ctx, previewCandidate);
         return;
       }
 
-      let lastErr: unknown;
-      for (const candidate of candidates.slice(0, 4)) {
-        try {
-          await dispatchMusicTrack(ctx, candidate);
-          return;
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      throw lastErr instanceof Error ? lastErr : new Error('Failed to download audio track.');
+      await ctx.reply(`No downloadable audio matched "${query}". Try specifying both artist and song title.`);
     },
   });
 
   commandRegistry.register({
     name: 'audius',
     category: 'Music & Media',
-    description: 'Search and download full-length MP3 tracks from Audius Music Network',
+    description: 'Search and play full-length MP3 tracks from Audius Music Network',
     usage: 'audius <track or artist>',
     ownerOnly: false,
     cooldownSec: 4,
@@ -360,12 +1000,12 @@ export function registerMusicCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}audius electronic lofi\``);
         return;
       }
-      const tracks = await searchAudiusTracks(query);
+      const tracks = await searchAudiusCandidates(query, null);
       if (tracks.length === 0) {
-        await ctx.reply(`No streamable Audius tracks found for "${query}".`);
+        await ctx.reply(`No matching streamable Audius tracks found for "${query}". Try \`${ctx.prefix}play ${query}\`.`);
         return;
       }
-      await dispatchMusicTrack(ctx, tracks[0]);
+      await resolveAndDispatchTrack(ctx, tracks[0]);
     },
   });
 
@@ -383,9 +1023,19 @@ export function registerMusicCommands(): void {
         return;
       }
       const { buffer, contentType } = await downloadBufferWithLimit(url);
+      const audioId = putCachedAudio(buffer, 'audio-download.mp3', 'audio/mpeg');
+      ctx.attachMedia?.({
+        type: 'audio',
+        url: `/api/media/cached-audio/${audioId}`,
+        downloadUrl: `/api/media/cached-audio/${audioId}?download=1`,
+        title: 'Downloaded Audio File',
+        artist: new URL(url).hostname,
+        isFullTrack: true,
+        source: 'Direct URL',
+      });
       if (ctx.chatJid === 'dashboard@local') {
         await ctx.reply(
-          `Downloaded ${(buffer.length / 1024).toFixed(1)} KB (${contentType}) from URL.`
+          `Downloaded ${(buffer.length / 1024).toFixed(1)} KB (${contentType}) from URL. Player ready below.`
         );
         return;
       }
@@ -605,17 +1255,25 @@ export function registerMusicCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}deezer Wizkid Essence\``);
         return;
       }
-      const tracks = await searchDeezerTracks(q);
+      const res = await fetchJsonSafe<{
+        data?: Array<{
+          title: string;
+          duration?: number;
+          link?: string;
+          artist?: { name?: string };
+        }>;
+      }>(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=5`, 8000);
+      const tracks = res.data || [];
       if (tracks.length === 0) {
         await ctx.reply(`No Deezer results found for "${q}".`);
         return;
       }
       const lines = tracks.map(
         (t, i) =>
-          `${i + 1}. *${t.title}* — ${t.artist} (${formatSec(t.durationSec)})\n   ${t.externalUrl || ''}`
+          `${i + 1}. *${t.title}* — ${t.artist?.name || 'Artist'} (${formatSec(t.duration)})\n   ${t.link || ''}`
       );
       await ctx.reply(
-        `*🎧 Deezer Results (${q})*\n\n${lines.join('\n\n')}\n\n_Run \`${ctx.prefix}play ${q}\` to download audio._`
+        `*🎧 Deezer Results (${q})*\n\n${lines.join('\n\n')}\n\n_Run \`${ctx.prefix}play ${q}\` to play the full track._`
       );
     },
   });
@@ -633,14 +1291,22 @@ export function registerMusicCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}itunes Davido Unavailable\``);
         return;
       }
-      const tracks = await searchItunesTracks(q);
+      const res = await fetchJsonSafe<{
+        results?: Array<{
+          trackName?: string;
+          artistName?: string;
+          collectionName?: string;
+          trackTimeMillis?: number;
+        }>;
+      }>(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=5`, 8000);
+      const tracks = res.results || [];
       if (tracks.length === 0) {
         await ctx.reply(`No iTunes tracks found for "${q}".`);
         return;
       }
       const lines = tracks.map(
         (t, i) =>
-          `${i + 1}. *${t.title}* — ${t.artist}${t.album ? ` [${t.album}]` : ''} (${formatSec(t.durationSec)})`
+          `${i + 1}. *${t.trackName}* — ${t.artistName}${t.collectionName ? ` [${t.collectionName}]` : ''} (${formatSec(t.trackTimeMillis ? Math.round(t.trackTimeMillis / 1000) : undefined)})`
       );
       await ctx.reply(`*🍎 iTunes Catalog (${q})*\n\n${lines.join('\n')}`);
     },
@@ -777,30 +1443,6 @@ export function registerMusicCommands(): void {
         clearTimeout(timer);
       }
 
-      // Fallback 1: old.reddit.com JSON (works on home/VPS IPs)
-      try {
-        const d = await fetchJsonSafe<{
-          data?: {
-            children?: Array<{
-              data: { title: string; score: number; permalink: string; author: string };
-            }>;
-          };
-        }>(`https://old.reddit.com/r/${encodeURIComponent(sub)}/hot.json?limit=5`, 5000);
-
-        const posts = (d.data?.children || []).slice(0, 5);
-        if (posts.length > 0) {
-          const lines = posts.map(
-            (p, i) =>
-              `${i + 1}. *${p.data.title}*\n   • ▲ ${p.data.score} · u/${p.data.author}\n   • https://reddit.com${p.data.permalink}`
-          );
-          await ctx.reply(`*🔥 Reddit r/${sub} Hot*\n\n${lines.join('\n\n')}`);
-          return;
-        }
-      } catch {
-        // Fallback 2 below when datacenter IP is blocked by Reddit WAF
-      }
-
-      // Fallback 2: Live Hacker News Algolia topic search
       const hn = await fetchJsonSafe<{
         hits?: Array<{ title?: string; url?: string; objectID: string; points?: number; author?: string }>;
       }>(

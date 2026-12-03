@@ -72,16 +72,27 @@ export function registerDeveloperCommands(): void {
     await ctx.reply(`\`\`\`\n${ascii}\n\`\`\``);
   });
 
-  reg('hash', 'Compute MD5, SHA-1, SHA-256, or SHA-512 cryptographic hash', 'hash <md5|sha1|sha256|sha512> <text>', async (ctx) => {
-    const algo = (ctx.args[0] || '').toLowerCase();
+  reg('hash', 'Compute or compare MD5, SHA-1, SHA-256, or SHA-512 cryptographic hashes', 'hash <md5|sha1|sha256|sha512|compare> <text_or_hash1> [hash2]', async (ctx) => {
+    const sub = (ctx.args[0] || '').toLowerCase();
+    if (sub === 'compare' && ctx.args.length >= 3) {
+      const h1 = ctx.args[1].trim().toLowerCase();
+      const h2 = ctx.args[2].trim().toLowerCase();
+      const b1 = Buffer.from(h1, 'utf8');
+      const b2 = Buffer.from(h2, 'utf8');
+      const match = b1.length === b2.length && crypto.timingSafeEqual(b1, b2);
+      await ctx.reply(
+        `*🔎 HASH COMPARISON*\n• Status: *${match ? '✅ EXACT MATCH' : '❌ MISMATCH'}*\n• Length: \`${h1.length}\` vs \`${h2.length}\``
+      );
+      return;
+    }
     const supported = ['md5', 'sha1', 'sha256', 'sha512'];
-    if (!supported.includes(algo) || ctx.args.length < 2) {
-      await ctx.reply(`Usage: \`${ctx.prefix}hash sha256 hello world\``);
+    if (!supported.includes(sub) || ctx.args.length < 2) {
+      await ctx.reply(`Usage: \`${ctx.prefix}hash sha256 hello world\` or \`${ctx.prefix}hash compare <h1> <h2>\``);
       return;
     }
     const text = ctx.args.slice(1).join(' ');
-    const digest = crypto.createHash(algo).update(text, 'utf8').digest('hex');
-    await ctx.reply(`*${algo.toUpperCase()}*:\n\`${digest}\``);
+    const digest = crypto.createHash(sub).update(text, 'utf8').digest('hex');
+    await ctx.reply(`*${sub.toUpperCase()}*:\n\`${digest}\``);
   });
 
   reg('sha256', 'Compute SHA-256 hash of text or replied message', 'sha256 <text>', async (ctx) => {

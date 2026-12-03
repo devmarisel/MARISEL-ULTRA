@@ -6,6 +6,7 @@ import {
   FileText,
   Film,
   Image as ImageIcon,
+  MessageSquare,
   Send,
   ShieldAlert,
   Trash2,
@@ -212,7 +213,7 @@ export function VaultTab({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
           <div className="p-4 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
             <div>
               <p className="text-sm font-medium text-white">
@@ -236,6 +237,35 @@ export function VaultTab({
               }`}
             >
               {state.config.autoViewOnce ? 'Active' : 'Off'}
+            </button>
+          </div>
+
+          <div className="p-4 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium text-white flex items-center gap-1.5">
+                <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Reveal in Chat (.antivv)</span>
+              </p>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Auto-send recovered View-Once back in chat
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={state.config.autoViewOnceRevealInChat}
+              onClick={() =>
+                void onUpdateConfig({
+                  autoViewOnceRevealInChat: !state.config.autoViewOnceRevealInChat,
+                })
+              }
+              className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                state.config.autoViewOnceRevealInChat
+                  ? 'bg-cyan-600/20 text-cyan-300 border border-cyan-500/30'
+                  : 'bg-[#151D2C] text-slate-400 border border-white/[0.08]'
+              }`}
+            >
+              {state.config.autoViewOnceRevealInChat ? 'In Chat' : 'Hidden'}
             </button>
           </div>
 

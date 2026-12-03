@@ -8,16 +8,11 @@ import type {
   ViewOnceVaultItem,
 } from '../types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const CONFIG_FILE = path.join(DATA_DIR, 'bot-config.json');
-const STATS_FILE = path.join(DATA_DIR, 'bot-stats.json');
-const CHATS_FILE = path.join(DATA_DIR, 'known-chats.json');
-const CHATBOT_CHATS_FILE = path.join(DATA_DIR, 'chatbot-chats.json');
-const VAULT_DIR = path.join(DATA_DIR, 'viewonce-vault');
-const VAULT_INDEX_FILE = path.join(DATA_DIR, 'viewonce-index.json');
-const RAW_KEYS_FILE = path.join(DATA_DIR, 'viewonce-keys.json');
-const MAX_VAULT_ITEMS = 40;
-const MAX_RAW_KEY_ITEMS = 60;
+const ROOT_DATA_DIR = path.resolve(process.cwd(), 'data');
+const TENANTS_DIR = path.join(ROOT_DATA_DIR, 'tenants');
+const MAX_VAULT_ITEMS = 100;
+const MAX_RAW_KEY_ITEMS = 250;
+export const DEFAULT_TENANT_ID = 'admin_super_1';
 
 export interface RawViewOnceKeyRecord {
   messageId: string;
@@ -36,6 +31,10 @@ export interface RawViewOnceKeyRecord {
   url?: string;
   participant?: string;
   fromMe?: boolean;
+  isEphemeral?: boolean;
+  ephemeralExpiration?: number;
+  validatedKeyLength?: number;
+  status?: 'captured' | 'corrupted' | 'decrypted';
 }
 
 const SUPPORTED_MODELS: ReadonlyArray<SupportedAiModel> = [
@@ -43,24 +42,22 @@ const SUPPORTED_MODELS: ReadonlyArray<SupportedAiModel> = [
   'gemini-3.1-flash-lite',
 ];
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(VAULT_DIR)) {
-    fs.mkdirSync(VAULT_DIR, { recursive: true });
-  }
+export function sanitizeTenantId(userId?: string | null): string {
+  const cleaned = String(userId || DEFAULT_TENANT_ID)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '_');
+  return cleaned || DEFAULT_TENANT_ID;
 }
 
-function defaultConfig(): BotConfig {
+function defaultConfig(isDefaultAdmin: boolean): BotConfig {
   const envPrefix = (process.env.BOT_PREFIX || '.').trim().slice(0, 3) || '.';
-  const envOwner = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
+  const envOwner = isDefaultAdmin ? (process.env.OWNER_NUMBER || '').replace(/\D/g, '') : '';
   return {
     botName: 'MARISEL-X ULTRA',
     developer: 'MARISEL DEV',
     prefix: envPrefix,
     ownerNumber: envOwner,
-    ownerName: 'MARISEL DEV',
+    ownerName: isDefaultAdmin ? 'MARISEL DEV' : 'Account Owner',
     repoUrl: 'https://github.com/marisel-dev/marisel-x-ultra',
     autoReconnect: true,
     antiSpamCooldownSec: 2,
@@ -73,9 +70,11 @@ function defaultConfig(): BotConfig {
     aiChatbotGlobal: false,
     autoViewOnce: true,
     autoViewOnceForward: true,
+    autoViewOnceRevealInChat: true,
     antiDelete: true,
     autoStatusView: false,
     antiLinkEnabled: false,
+    autoApproveMembers: false,
   };
 }
 
@@ -101,14 +100,31 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJsonFile(filePath: string, value: unknown): void {
-  ensureDataDir();
+function ensureDir(dir: string): void {
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
+
+function writeJsonFile(dataDir: string, vaultDir: string, filePath: string, value: unknown): void {
+  ensureDir(dataDir);
+  ensureDir(vaultDir);
   const tempFile = `${filePath}.tmp`;
   fs.writeFileSync(tempFile, JSON.stringify(value, null, 2), 'utf8');
   fs.renameSync(tempFile, filePath);
 }
 
-class ConfigStore {
+export class ConfigStore {
+  readonly tenantId: string;
+  private readonly dataDir: string;
+  private readonly configFile: string;
+  private readonly statsFile: string;
+  private readonly chatsFile: string;
+  private readonly chatbotChatsFile: string;
+  private readonly vaultDir: string;
+  private readonly vaultIndexFile: string;
+  private readonly rawKeysFile: string;
+
   private config: BotConfig;
   private stats: BotStats;
   private knownChats: Set<string>;
@@ -116,35 +132,51 @@ class ConfigStore {
   private vaultItems: ViewOnceVaultItem[];
   private rawKeyItems: RawViewOnceKeyRecord[];
 
-  constructor() {
-    ensureDataDir();
-    const savedConfig = readJsonFile<Partial<BotConfig>>(CONFIG_FILE, {});
-    const merged = { ...defaultConfig(), ...savedConfig };
+  constructor(userId: string = DEFAULT_TENANT_ID) {
+    this.tenantId = sanitizeTenantId(userId);
+    const isDefaultAdmin = this.tenantId === DEFAULT_TENANT_ID;
+    this.dataDir = isDefaultAdmin
+      ? ROOT_DATA_DIR
+      : path.join(TENANTS_DIR, this.tenantId);
+
+    this.configFile = path.join(this.dataDir, 'bot-config.json');
+    this.statsFile = path.join(this.dataDir, 'bot-stats.json');
+    this.chatsFile = path.join(this.dataDir, 'known-chats.json');
+    this.chatbotChatsFile = path.join(this.dataDir, 'chatbot-chats.json');
+    this.vaultDir = path.join(this.dataDir, 'viewonce-vault');
+    this.vaultIndexFile = path.join(this.dataDir, 'viewonce-index.json');
+    this.rawKeysFile = path.join(this.dataDir, 'viewonce-keys.json');
+
+    ensureDir(this.dataDir);
+    ensureDir(this.vaultDir);
+
+    const savedConfig = readJsonFile<Partial<BotConfig>>(this.configFile, {});
+    const merged = { ...defaultConfig(isDefaultAdmin), ...savedConfig };
     if (!SUPPORTED_MODELS.includes(merged.aiModel)) {
       merged.aiModel = 'gemini-4-hydrogen';
     }
     this.config = merged;
-    writeJsonFile(CONFIG_FILE, this.config);
+    writeJsonFile(this.dataDir, this.vaultDir, this.configFile, this.config);
 
-    const savedStats = readJsonFile<Partial<BotStats>>(STATS_FILE, {});
+    const savedStats = readJsonFile<Partial<BotStats>>(this.statsFile, {});
     this.stats = {
       ...defaultStats(),
       ...savedStats,
       commandUsageByName: { ...(savedStats.commandUsageByName || {}) },
     };
 
-    const savedChats = readJsonFile<string[]>(CHATS_FILE, []);
+    const savedChats = readJsonFile<string[]>(this.chatsFile, []);
     this.knownChats = new Set(Array.isArray(savedChats) ? savedChats : []);
 
-    const savedChatbotChats = readJsonFile<string[]>(CHATBOT_CHATS_FILE, []);
+    const savedChatbotChats = readJsonFile<string[]>(this.chatbotChatsFile, []);
     this.chatbotEnabledChats = new Set(
       Array.isArray(savedChatbotChats) ? savedChatbotChats : []
     );
 
-    const savedVault = readJsonFile<ViewOnceVaultItem[]>(VAULT_INDEX_FILE, []);
+    const savedVault = readJsonFile<ViewOnceVaultItem[]>(this.vaultIndexFile, []);
     this.vaultItems = Array.isArray(savedVault) ? savedVault : [];
 
-    const savedRawKeys = readJsonFile<RawViewOnceKeyRecord[]>(RAW_KEYS_FILE, []);
+    const savedRawKeys = readJsonFile<RawViewOnceKeyRecord[]>(this.rawKeysFile, []);
     this.rawKeyItems = Array.isArray(savedRawKeys) ? savedRawKeys : [];
   }
 
@@ -154,6 +186,13 @@ class ConfigStore {
 
   updateConfig(patch: Partial<BotConfig>): BotConfig {
     const next = { ...this.config };
+
+    if (typeof patch.botName === 'string') {
+      const cleanName = patch.botName.trim();
+      if (cleanName && cleanName.length <= 48) {
+        next.botName = cleanName;
+      }
+    }
 
     if (typeof patch.prefix === 'string') {
       const cleaned = patch.prefix.trim();
@@ -204,9 +243,11 @@ class ConfigStore {
         | 'aiChatbotGlobal'
         | 'autoViewOnce'
         | 'autoViewOnceForward'
+        | 'autoViewOnceRevealInChat'
         | 'antiDelete'
         | 'autoStatusView'
         | 'antiLinkEnabled'
+        | 'autoApproveMembers'
       >
     > = [
       'autoReconnect',
@@ -215,9 +256,11 @@ class ConfigStore {
       'aiChatbotGlobal',
       'autoViewOnce',
       'autoViewOnceForward',
+      'autoViewOnceRevealInChat',
       'antiDelete',
       'autoStatusView',
       'antiLinkEnabled',
+      'autoApproveMembers',
     ];
 
     for (const key of booleanKeys) {
@@ -258,7 +301,7 @@ class ConfigStore {
     }
 
     this.config = next;
-    writeJsonFile(CONFIG_FILE, this.config);
+    writeJsonFile(this.dataDir, this.vaultDir, this.configFile, this.config);
     return this.getConfig();
   }
 
@@ -271,34 +314,34 @@ class ConfigStore {
 
   incrementMessageReceived(): void {
     this.stats.messagesReceived += 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   incrementMessageSent(): void {
     this.stats.messagesSent += 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   incrementCommandUsed(commandName: string): void {
     this.stats.commandsUsed += 1;
     this.stats.commandUsageByName[commandName] =
       (this.stats.commandUsageByName[commandName] || 0) + 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   incrementAiReply(): void {
     this.stats.aiReplies += 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   incrementViewOnceRecovered(): void {
     this.stats.viewOnceRecovered += 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   incrementDeletedRecovered(): void {
     this.stats.deletedRecovered += 1;
-    writeJsonFile(STATS_FILE, this.stats);
+    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
   }
 
   recordKnownChat(jid: string): void {
@@ -307,7 +350,7 @@ class ConfigStore {
     }
     if (!this.knownChats.has(jid)) {
       this.knownChats.add(jid);
-      writeJsonFile(CHATS_FILE, Array.from(this.knownChats));
+      writeJsonFile(this.dataDir, this.vaultDir, this.chatsFile, Array.from(this.knownChats));
     }
   }
 
@@ -326,10 +369,14 @@ class ConfigStore {
     } else {
       this.chatbotEnabledChats.delete(jid);
     }
-    writeJsonFile(CHATBOT_CHATS_FILE, Array.from(this.chatbotEnabledChats));
+    writeJsonFile(
+      this.dataDir,
+      this.vaultDir,
+      this.chatbotChatsFile,
+      Array.from(this.chatbotEnabledChats)
+    );
   }
 
-  // View-Once Vault Persistence
   saveVaultItem(params: {
     messageId?: string;
     chatJid: string;
@@ -337,10 +384,11 @@ class ConfigStore {
     senderName: string;
     mediaType: 'image' | 'video' | 'audio' | 'document';
     mimetype: string;
+    ptt?: boolean;
     caption: string;
     buffer: Buffer;
   }): ViewOnceVaultItem {
-    ensureDataDir();
+    ensureDir(this.vaultDir);
     if (params.messageId) {
       const existing = this.vaultItems.find(
         (v) => v.messageId && v.messageId === params.messageId
@@ -362,7 +410,7 @@ class ConfigStore {
               ? 'pdf'
               : 'bin';
     const filename = `${id}.${ext}`;
-    const filePath = path.join(VAULT_DIR, filename);
+    const filePath = path.join(this.vaultDir, filename);
     fs.writeFileSync(filePath, params.buffer);
 
     const item: ViewOnceVaultItem = {
@@ -374,6 +422,7 @@ class ConfigStore {
       senderName: params.senderName,
       mediaType: params.mediaType,
       mimetype: params.mimetype,
+      ...(typeof params.ptt === 'boolean' ? { ptt: params.ptt } : {}),
       caption: params.caption,
       sizeBytes: params.buffer.length,
       filename,
@@ -383,14 +432,14 @@ class ConfigStore {
     while (this.vaultItems.length > MAX_VAULT_ITEMS) {
       const removed = this.vaultItems.pop();
       if (removed) {
-        const oldPath = path.resolve(VAULT_DIR, path.basename(removed.filename));
-        if (oldPath.startsWith(VAULT_DIR + path.sep) && fs.existsSync(oldPath)) {
+        const oldPath = path.resolve(this.vaultDir, path.basename(removed.filename));
+        if (oldPath.startsWith(this.vaultDir + path.sep) && fs.existsSync(oldPath)) {
           fs.unlinkSync(oldPath);
         }
       }
     }
 
-    writeJsonFile(VAULT_INDEX_FILE, this.vaultItems);
+    writeJsonFile(this.dataDir, this.vaultDir, this.vaultIndexFile, this.vaultItems);
     return item;
   }
 
@@ -401,8 +450,8 @@ class ConfigStore {
   getVaultFile(id: string): { item: ViewOnceVaultItem; filePath: string } | null {
     const item = this.vaultItems.find((v) => v.id === id);
     if (!item) return null;
-    const resolved = path.resolve(VAULT_DIR, path.basename(item.filename));
-    if (!resolved.startsWith(VAULT_DIR + path.sep) || !fs.existsSync(resolved)) {
+    const resolved = path.resolve(this.vaultDir, path.basename(item.filename));
+    if (!resolved.startsWith(this.vaultDir + path.sep) || !fs.existsSync(resolved)) {
       return null;
     }
     return { item, filePath: resolved };
@@ -420,24 +469,24 @@ class ConfigStore {
     const idx = this.vaultItems.findIndex((v) => v.id === id);
     if (idx === -1) return false;
     const [removed] = this.vaultItems.splice(idx, 1);
-    const resolved = path.resolve(VAULT_DIR, path.basename(removed.filename));
-    if (resolved.startsWith(VAULT_DIR + path.sep) && fs.existsSync(resolved)) {
+    const resolved = path.resolve(this.vaultDir, path.basename(removed.filename));
+    if (resolved.startsWith(this.vaultDir + path.sep) && fs.existsSync(resolved)) {
       fs.unlinkSync(resolved);
     }
-    writeJsonFile(VAULT_INDEX_FILE, this.vaultItems);
+    writeJsonFile(this.dataDir, this.vaultDir, this.vaultIndexFile, this.vaultItems);
     return true;
   }
 
   clearVault(): number {
     const count = this.vaultItems.length;
     for (const item of this.vaultItems) {
-      const resolved = path.resolve(VAULT_DIR, path.basename(item.filename));
-      if (resolved.startsWith(VAULT_DIR + path.sep) && fs.existsSync(resolved)) {
+      const resolved = path.resolve(this.vaultDir, path.basename(item.filename));
+      if (resolved.startsWith(this.vaultDir + path.sep) && fs.existsSync(resolved)) {
         fs.unlinkSync(resolved);
       }
     }
     this.vaultItems = [];
-    writeJsonFile(VAULT_INDEX_FILE, []);
+    writeJsonFile(this.dataDir, this.vaultDir, this.vaultIndexFile, []);
     return count;
   }
 
@@ -452,7 +501,7 @@ class ConfigStore {
         this.rawKeyItems.length = MAX_RAW_KEY_ITEMS;
       }
     }
-    writeJsonFile(RAW_KEYS_FILE, this.rawKeyItems);
+    writeJsonFile(this.dataDir, this.vaultDir, this.rawKeysFile, this.rawKeyItems);
   }
 
   getRawViewOnceMeta(messageId: string): RawViewOnceKeyRecord | null {
@@ -460,4 +509,16 @@ class ConfigStore {
   }
 }
 
-export const configStore = new ConfigStore();
+const tenantStores = new Map<string, ConfigStore>();
+
+export function getConfigStore(userId?: string | null): ConfigStore {
+  const tid = sanitizeTenantId(userId);
+  let store = tenantStores.get(tid);
+  if (!store) {
+    store = new ConfigStore(tid);
+    tenantStores.set(tid, store);
+  }
+  return store;
+}
+
+export const configStore = getConfigStore(DEFAULT_TENANT_ID);

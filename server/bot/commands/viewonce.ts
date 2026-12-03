@@ -2,12 +2,14 @@ import {
   downloadContentFromMessage,
   downloadMediaMessage,
   extractMessageContent,
+  getMediaKeys,
   normalizeMessageContent,
   type MediaType,
   type proto,
   type WAMessage,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import crypto from 'crypto';
 import fs from 'fs';
 import pino from 'pino';
 import {
@@ -20,16 +22,74 @@ const silentLogger = pino({ level: 'silent' });
 
 export interface ExtractedViewOnceMedia {
   mediaType: 'image' | 'video' | 'audio' | 'document';
+  hkdfMediaType?: MediaType;
   mimetype: string;
   caption: string;
   ptt: boolean;
   fileName?: string;
   innerMessage: proto.IMessage;
+  isEphemeral?: boolean;
+  ephemeralExpiration?: number;
   mediaNode:
     | proto.Message.IImageMessage
     | proto.Message.IVideoMessage
     | proto.Message.IAudioMessage
-    | proto.Message.IDocumentMessage;
+    | proto.Message.IDocumentMessage
+    | proto.Message.IStickerMessage;
+}
+
+export interface ValidatedViewOnceKeys {
+  valid: boolean;
+  reason?: string;
+  mediaKey?: Buffer;
+  directPath?: string;
+  url?: string;
+  fileSha256?: Buffer;
+  fileEncSha256?: Buffer;
+  fileLength?: number;
+}
+
+export function validateViewOnceMediaKeys(
+  mediaNode: unknown
+): ValidatedViewOnceKeys {
+  if (!mediaNode || typeof mediaNode !== 'object') {
+    return { valid: false, reason: 'Media node is missing or empty' };
+  }
+  const node = mediaNode as Record<string, unknown>;
+  const mediaKey = normalizeBinaryField(node.mediaKey);
+  if (!mediaKey) {
+    return { valid: false, reason: 'Missing mediaKey in payload' };
+  }
+  if (mediaKey.length !== 32) {
+    return {
+      valid: false,
+      reason: `Corrupted mediaKey length: ${mediaKey.length} bytes (expected 32-byte AES-256 HKDF key)`,
+    };
+  }
+
+  const directPath =
+    typeof node.directPath === 'string' ? node.directPath.trim() : '';
+  const url = typeof node.url === 'string' ? node.url.trim() : '';
+  if (!directPath && !url) {
+    return {
+      valid: false,
+      reason: 'Missing media download path (both directPath and url are empty)',
+    };
+  }
+
+  const fileSha256 = normalizeBinaryField(node.fileSha256);
+  const fileEncSha256 = normalizeBinaryField(node.fileEncSha256);
+  const fileLength = Number(node.fileLength || 0);
+
+  return {
+    valid: true,
+    mediaKey,
+    directPath: directPath || undefined,
+    url: url || undefined,
+    fileSha256,
+    fileEncSha256,
+    fileLength: fileLength > 0 ? fileLength : undefined,
+  };
 }
 
 export function normalizeBinaryField(val: unknown): Buffer | undefined {
@@ -63,11 +123,18 @@ export function normalizeBinaryField(val: unknown): Buffer | undefined {
 
 function unwrapMessageRecursive(
   raw: proto.IMessage | null | undefined
-): { message: proto.IMessage; isViewOnceWrapper: boolean } | null {
+): {
+  message: proto.IMessage;
+  isViewOnceWrapper: boolean;
+  isEphemeral: boolean;
+  ephemeralExpiration?: number;
+} | null {
   let current = raw;
   let isViewOnceWrapper = false;
+  let isEphemeral = false;
+  let ephemeralExpiration: number | undefined;
 
-  for (let depth = 0; depth < 7 && current; depth += 1) {
+  for (let depth = 0; depth < 8 && current; depth += 1) {
     if (
       current.viewOnceMessage?.message ||
       current.viewOnceMessageV2?.message ||
@@ -81,6 +148,11 @@ function unwrapMessageRecursive(
       continue;
     }
     if (current.ephemeralMessage?.message) {
+      isEphemeral = true;
+      const eph = current.ephemeralMessage as { expiration?: number; message?: proto.IMessage };
+      if (typeof eph.expiration === 'number') {
+        ephemeralExpiration = eph.expiration;
+      }
       current = current.ephemeralMessage.message;
       continue;
     }
@@ -112,13 +184,38 @@ function unwrapMessageRecursive(
       current = current.groupStatusMessageV2.message;
       continue;
     }
+    if (current.groupMentionedMessage?.message) {
+      current = current.groupMentionedMessage.message;
+      continue;
+    }
+    if (current.lottieStickerMessage?.message) {
+      current = current.lottieStickerMessage.message;
+      continue;
+    }
+    if (current.eventCoverImage?.message) {
+      current = current.eventCoverImage.message;
+      continue;
+    }
+    if (current.pollCreationOptionImageMessage?.message) {
+      current = current.pollCreationOptionImageMessage.message;
+      continue;
+    }
+    if (current.statusMentionMessage?.message) {
+      current = current.statusMentionMessage.message;
+      continue;
+    }
     break;
   }
 
   if (!current) return null;
   const normalized =
     extractMessageContent(current) || normalizeMessageContent(current) || current;
-  return { message: normalized, isViewOnceWrapper };
+  return {
+    message: normalized,
+    isViewOnceWrapper,
+    isEphemeral,
+    ephemeralExpiration,
+  };
 }
 
 export function extractViewOnceMedia(
@@ -128,7 +225,8 @@ export function extractViewOnceMedia(
   const unwrappedResult = unwrapMessageRecursive(rawMessage);
   if (!unwrappedResult) return null;
 
-  const { message: unwrapped, isViewOnceWrapper } = unwrappedResult;
+  const { message: unwrapped, isViewOnceWrapper, isEphemeral, ephemeralExpiration } =
+    unwrappedResult;
 
   if (
     unwrapped.imageMessage &&
@@ -136,9 +234,12 @@ export function extractViewOnceMedia(
   ) {
     return {
       mediaType: 'image',
+      hkdfMediaType: 'image',
       mimetype: unwrapped.imageMessage.mimetype || 'image/jpeg',
       caption: unwrapped.imageMessage.caption || '',
       ptt: false,
+      isEphemeral,
+      ephemeralExpiration,
       innerMessage: { imageMessage: unwrapped.imageMessage },
       mediaNode: unwrapped.imageMessage,
     };
@@ -150,11 +251,31 @@ export function extractViewOnceMedia(
   ) {
     return {
       mediaType: 'video',
+      hkdfMediaType: 'video',
       mimetype: unwrapped.videoMessage.mimetype || 'video/mp4',
       caption: unwrapped.videoMessage.caption || '',
       ptt: false,
+      isEphemeral,
+      ephemeralExpiration,
       innerMessage: { videoMessage: unwrapped.videoMessage },
       mediaNode: unwrapped.videoMessage,
+    };
+  }
+
+  if (
+    unwrapped.ptvMessage &&
+    (allowUnflaggedMedia || isViewOnceWrapper || unwrapped.ptvMessage.viewOnce)
+  ) {
+    return {
+      mediaType: 'video',
+      hkdfMediaType: 'ptv',
+      mimetype: unwrapped.ptvMessage.mimetype || 'video/mp4',
+      caption: unwrapped.ptvMessage.caption || '',
+      ptt: false,
+      isEphemeral,
+      ephemeralExpiration,
+      innerMessage: { ptvMessage: unwrapped.ptvMessage },
+      mediaNode: unwrapped.ptvMessage,
     };
   }
 
@@ -164,9 +285,12 @@ export function extractViewOnceMedia(
   ) {
     return {
       mediaType: 'audio',
+      hkdfMediaType: unwrapped.audioMessage.ptt ? 'ptt' : 'audio',
       mimetype: unwrapped.audioMessage.mimetype || 'audio/ogg; codecs=opus',
       caption: '',
       ptt: Boolean(unwrapped.audioMessage.ptt),
+      isEphemeral,
+      ephemeralExpiration,
       innerMessage: { audioMessage: unwrapped.audioMessage },
       mediaNode: unwrapped.audioMessage,
     };
@@ -180,12 +304,34 @@ export function extractViewOnceMedia(
   ) {
     return {
       mediaType: 'document',
+      hkdfMediaType: 'document',
       mimetype: unwrapped.documentMessage.mimetype || 'application/octet-stream',
       caption: unwrapped.documentMessage.caption || '',
       ptt: false,
       fileName: unwrapped.documentMessage.fileName || 'viewonce-file',
+      isEphemeral,
+      ephemeralExpiration,
       innerMessage: { documentMessage: unwrapped.documentMessage },
       mediaNode: unwrapped.documentMessage,
+    };
+  }
+
+  if (
+    unwrapped.stickerMessage &&
+    (allowUnflaggedMedia ||
+      isViewOnceWrapper ||
+      Boolean((unwrapped.stickerMessage as { viewOnce?: boolean | null }).viewOnce))
+  ) {
+    return {
+      mediaType: 'image',
+      hkdfMediaType: 'sticker',
+      mimetype: unwrapped.stickerMessage.mimetype || 'image/webp',
+      caption: '',
+      ptt: false,
+      isEphemeral,
+      ephemeralExpiration,
+      innerMessage: { stickerMessage: unwrapped.stickerMessage },
+      mediaNode: unwrapped.stickerMessage,
     };
   }
 
@@ -200,11 +346,14 @@ export function toRawViewOnceKeyRecord(params: {
   fromMe?: boolean;
   extracted: ExtractedViewOnceMedia;
 }): RawViewOnceKeyRecord | null {
-  const mediaKeyBuf = normalizeBinaryField(params.extracted.mediaNode.mediaKey);
-  if (!mediaKeyBuf || !params.messageId) return null;
+  if (!params.messageId) return null;
 
-  const shaBuf = normalizeBinaryField(params.extracted.mediaNode.fileSha256);
-  const encShaBuf = normalizeBinaryField(params.extracted.mediaNode.fileEncSha256);
+  const validation = validateViewOnceMediaKeys(params.extracted.mediaNode);
+  const mediaKeyBuf = validation.mediaKey;
+  if (!mediaKeyBuf) return null;
+
+  const shaBuf = validation.fileSha256;
+  const encShaBuf = validation.fileEncSha256;
 
   return {
     messageId: params.messageId,
@@ -219,14 +368,16 @@ export function toRawViewOnceKeyRecord(params: {
     mediaKeyBase64: mediaKeyBuf.toString('base64'),
     ...(shaBuf ? { fileSha256Base64: shaBuf.toString('base64') } : {}),
     ...(encShaBuf ? { fileEncSha256Base64: encShaBuf.toString('base64') } : {}),
-    ...(params.extracted.mediaNode.directPath
-      ? { directPath: params.extracted.mediaNode.directPath }
-      : {}),
-    ...(params.extracted.mediaNode.url
-      ? { url: params.extracted.mediaNode.url }
-      : {}),
+    ...(validation.directPath ? { directPath: validation.directPath } : {}),
+    ...(validation.url ? { url: validation.url } : {}),
     ...(params.participant ? { participant: params.participant } : {}),
     ...(typeof params.fromMe === 'boolean' ? { fromMe: params.fromMe } : {}),
+    isEphemeral: Boolean(params.extracted.isEphemeral),
+    ...(typeof params.extracted.ephemeralExpiration === 'number'
+      ? { ephemeralExpiration: params.extracted.ephemeralExpiration }
+      : {}),
+    validatedKeyLength: mediaKeyBuf.length,
+    status: validation.valid ? 'captured' : 'corrupted',
   };
 }
 
@@ -306,8 +457,111 @@ async function streamToBuffer(stream: AsyncIterable<Uint8Array | Buffer>): Promi
   return Buffer.concat(chunks);
 }
 
+function buildCandidateDownloadUrls(directPath?: string, url?: string): string[] {
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  const push = (u?: string) => {
+    if (!u || !u.startsWith('http')) return;
+    if (!seen.has(u)) {
+      seen.add(u);
+      urls.push(u);
+    }
+  };
+
+  push(url);
+  if (directPath) {
+    const cleanPath = directPath.startsWith('/') ? directPath : `/${directPath}`;
+    if (url) {
+      try {
+        const parsedHost = new URL(url).host;
+        push(`https://${parsedHost}${cleanPath}`);
+      } catch {
+        // Ignore malformed URL
+      }
+    }
+    push(`https://mmg.whatsapp.net${cleanPath}`);
+    push(`https://mms.whatsapp.net${cleanPath}`);
+  }
+  return urls;
+}
+
+async function fetchAndDecryptDirect(
+  downloadUrl: string,
+  mediaKey: Buffer,
+  hkdfType: MediaType,
+  expectedFileSha256?: Buffer
+): Promise<Buffer> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  let encBuf: Buffer;
+  try {
+    const res = await fetch(downloadUrl, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        Origin: 'https://web.whatsapp.com',
+        'User-Agent': 'WhatsApp/2.24.24.78 Mozilla/5.0',
+      },
+    });
+    if (!res.ok) {
+      const err = new Error(`WhatsApp CDN returned HTTP ${res.status}`) as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = res.status;
+      throw err;
+    }
+    const arr = await res.arrayBuffer();
+    encBuf = Buffer.from(arr);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (encBuf.length <= 16) {
+    throw new Error('Encrypted media payload was too small.');
+  }
+
+  const { cipherKey, iv, macKey } = await getMediaKeys(mediaKey, hkdfType);
+
+  // WhatsApp media blobs end with a 10-byte HMAC-SHA256 MAC
+  let ciphertext = encBuf;
+  if (encBuf.length > 26 && (encBuf.length - 10) % 16 === 0) {
+    const candidateCipher = encBuf.subarray(0, encBuf.length - 10);
+    const trailingMac = encBuf.subarray(encBuf.length - 10);
+    if (macKey) {
+      const computedMac = crypto
+        .createHmac('sha256', macKey)
+        .update(iv)
+        .update(candidateCipher)
+        .digest()
+        .subarray(0, 10);
+      if (crypto.timingSafeEqual(trailingMac, computedMac)) {
+        ciphertext = candidateCipher;
+      } else {
+        ciphertext = candidateCipher;
+      }
+    } else {
+      ciphertext = candidateCipher;
+    }
+  }
+
+  const decipher = crypto.createDecipheriv('aes-256-cbc', cipherKey, iv);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  if (decrypted.length === 0) {
+    throw new Error('Decrypted media buffer was empty.');
+  }
+
+  if (expectedFileSha256 && expectedFileSha256.length === 32) {
+    const actualSha = crypto.createHash('sha256').update(decrypted).digest();
+    if (!crypto.timingSafeEqual(actualSha, expectedFileSha256)) {
+      throw new Error('Decrypted SHA-256 mismatch.');
+    }
+  }
+
+  return decrypted;
+}
+
 export async function decryptViewOnceBuffer(
-  sock: WASocket,
+  sock: WASocket | undefined | null,
   key: proto.IMessageKey,
   extracted: ExtractedViewOnceMedia
 ): Promise<Buffer> {
@@ -318,89 +572,181 @@ export async function decryptViewOnceBuffer(
     );
   }
 
-  const directPath = extracted.mediaNode.directPath || undefined;
-  const url = extracted.mediaNode.url || undefined;
-  const mediaType = extracted.mediaType as MediaType;
+  let directPath = extracted.mediaNode.directPath || undefined;
+  let url = extracted.mediaNode.url || undefined;
+  const fileSha256 = normalizeBinaryField(extracted.mediaNode.fileSha256);
+  const fileEncSha256 = normalizeBinaryField(extracted.mediaNode.fileEncSha256);
+  const mediaType = (extracted.hkdfMediaType || extracted.mediaType) as MediaType;
+  const hkdfCandidates: MediaType[] = Array.from(
+    new Set<MediaType>([
+      mediaType,
+      extracted.mediaType as MediaType,
+      ...(extracted.mediaType === 'audio' ? (['ptt', 'audio'] as MediaType[]) : []),
+      ...(extracted.mediaType === 'video' ? (['ptv', 'video'] as MediaType[]) : []),
+      ...(extracted.mediaType === 'image' ? (['sticker', 'image'] as MediaType[]) : []),
+    ])
+  );
 
-  const attempts: Array<() => Promise<Buffer>> = [
-    async () => {
-      const stream = await downloadContentFromMessage(
-        { mediaKey, directPath, url },
-        mediaType
-      );
-      return streamToBuffer(stream);
-    },
-  ];
+  const tryAllDownloadStrategies = async (
+    currUrl?: string,
+    currDirectPath?: string
+  ): Promise<{ buffer?: Buffer; lastErr?: unknown; needsReupload: boolean }> => {
+    let lastErr: unknown;
+    let needsReupload = false;
 
-  if (url) {
-    attempts.push(async () => {
-      const stream = await downloadContentFromMessage({ mediaKey, url }, mediaType);
-      return streamToBuffer(stream);
-    });
-  }
+    // Strategy 1: Baileys downloadContentFromMessage across full URL, directPath, and CDN hosts
+    const dcAttempts: Array<() => Promise<Buffer>> = [];
+    if (currUrl) {
+      dcAttempts.push(async () => {
+        const stream = await downloadContentFromMessage({ mediaKey, url: currUrl }, mediaType);
+        return streamToBuffer(stream);
+      });
+    }
+    if (currDirectPath || currUrl) {
+      dcAttempts.push(async () => {
+        const stream = await downloadContentFromMessage(
+          { mediaKey, directPath: currDirectPath, url: currUrl },
+          mediaType
+        );
+        return streamToBuffer(stream);
+      });
+      dcAttempts.push(async () => {
+        const stream = await downloadContentFromMessage(
+          { mediaKey, directPath: currDirectPath, url: currUrl },
+          mediaType,
+          { host: 'mmg.whatsapp.net' } as Record<string, unknown>
+        );
+        return streamToBuffer(stream);
+      });
+      dcAttempts.push(async () => {
+        const stream = await downloadContentFromMessage(
+          { mediaKey, directPath: currDirectPath, url: currUrl },
+          mediaType,
+          { host: 'mms.whatsapp.net' } as Record<string, unknown>
+        );
+        return streamToBuffer(stream);
+      });
+    }
 
-  if (directPath) {
-    attempts.push(async () => {
-      const stream = await downloadContentFromMessage(
-        { mediaKey, directPath },
-        mediaType,
-        { host: 'mmg.whatsapp.net' } as Record<string, unknown>
-      );
-      return streamToBuffer(stream);
-    });
-  }
-
-  attempts.push(async () => {
-    const normalizedNode = {
-      ...extracted.mediaNode,
-      mediaKey,
-      ...(normalizeBinaryField(extracted.mediaNode.fileSha256)
-        ? { fileSha256: normalizeBinaryField(extracted.mediaNode.fileSha256) }
-        : {}),
-      ...(normalizeBinaryField(extracted.mediaNode.fileEncSha256)
-        ? { fileEncSha256: normalizeBinaryField(extracted.mediaNode.fileEncSha256) }
-        : {}),
-    };
-    const innerMsg: proto.IMessage =
-      extracted.mediaType === 'image'
-        ? { imageMessage: normalizedNode as proto.Message.IImageMessage }
-        : extracted.mediaType === 'video'
-          ? { videoMessage: normalizedNode as proto.Message.IVideoMessage }
-          : extracted.mediaType === 'document'
-            ? { documentMessage: normalizedNode as proto.Message.IDocumentMessage }
-            : { audioMessage: normalizedNode as proto.Message.IAudioMessage };
-
-    const syntheticMsg: WAMessage = {
-      key,
-      message: innerMsg,
-    };
-    const buf = await downloadMediaMessage(
-      syntheticMsg,
-      'buffer',
-      {},
-      {
-        reuploadRequest: sock.updateMediaMessage,
-        logger: silentLogger,
+    for (const run of dcAttempts) {
+      try {
+        const buf = await run();
+        if (buf && buf.length > 0) return { buffer: buf, needsReupload: false };
+      } catch (err) {
+        lastErr = err;
+        const status =
+          (err as { output?: { statusCode?: number }; statusCode?: number; status?: number })
+            ?.output?.statusCode ??
+          (err as { statusCode?: number })?.statusCode ??
+          (err as { status?: number })?.status;
+        if (status === 403 || status === 404 || status === 410 || status === 412) {
+          needsReupload = true;
+        }
       }
+    }
+
+    // Strategy 2: Direct fetch + manual HKDF + AES-256-CBC decryption across CDN URLs & HKDF mappings
+    const candidateUrls = buildCandidateDownloadUrls(currDirectPath, currUrl);
+    for (const candidateUrl of candidateUrls) {
+      for (const hkdfType of hkdfCandidates) {
+        try {
+          const buf = await fetchAndDecryptDirect(candidateUrl, mediaKey, hkdfType, fileSha256);
+          if (buf && buf.length > 0) return { buffer: buf, needsReupload: false };
+        } catch (err) {
+          lastErr = err;
+          const status = (err as { statusCode?: number })?.statusCode;
+          if (status === 403 || status === 404 || status === 410 || status === 412) {
+            needsReupload = true;
+          }
+        }
+      }
+    }
+
+    return { lastErr, needsReupload };
+  };
+
+  const firstPass = await tryAllDownloadStrategies(url, directPath);
+  if (firstPass.buffer) return firstPass.buffer;
+
+  // Strategy 3: Explicitly request WhatsApp media re-upload (bypasses Baileys v7 Boom.status bug!)
+  if (sock && typeof sock.updateMediaMessage === 'function' && key?.id && key?.remoteJid) {
+    const syntheticUrl =
+      url || (directPath ? `https://mmg.whatsapp.net${directPath.startsWith('/') ? directPath : `/${directPath}`}` : undefined);
+
+    const buildSyntheticMsg = (fromMeOverride: boolean): WAMessage => {
+      const normalizedNode = {
+        ...extracted.mediaNode,
+        mediaKey,
+        ...(syntheticUrl ? { url: syntheticUrl } : {}),
+        ...(directPath ? { directPath } : {}),
+        ...(fileSha256 ? { fileSha256 } : {}),
+        ...(fileEncSha256 ? { fileEncSha256 } : {}),
+      };
+      const innerMsg: proto.IMessage =
+        extracted.mediaType === 'image'
+          ? { imageMessage: normalizedNode as proto.Message.IImageMessage }
+          : extracted.mediaType === 'video'
+            ? { videoMessage: normalizedNode as proto.Message.IVideoMessage }
+            : extracted.mediaType === 'document'
+              ? { documentMessage: normalizedNode as proto.Message.IDocumentMessage }
+              : { audioMessage: normalizedNode as proto.Message.IAudioMessage };
+      return {
+        key: { ...key, fromMe: fromMeOverride },
+        message: innerMsg,
+      };
+    };
+
+    const fromMeCandidates = Array.from(
+      new Set<boolean>([Boolean(key.fromMe), !Boolean(key.fromMe)])
     );
-    return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
-  });
 
-  let lastErr: unknown;
-  for (const runAttempt of attempts) {
-    try {
-      const combined = await runAttempt();
-      if (combined && combined.length > 0) {
-        return combined;
+    for (const fromMeVal of fromMeCandidates) {
+      try {
+        const syntheticMsg = buildSyntheticMsg(fromMeVal);
+        const refreshedMsg = await Promise.race([
+          sock.updateMediaMessage(syntheticMsg),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Media re-upload request timed out')), 6000)
+          ),
+        ]);
+        const refreshedContent = extractMessageContent(refreshedMsg.message);
+        const refreshedMedia =
+          refreshedContent?.imageMessage ||
+          refreshedContent?.videoMessage ||
+          refreshedContent?.audioMessage ||
+          refreshedContent?.documentMessage ||
+          refreshedContent?.stickerMessage;
+
+        if (refreshedMedia?.url || refreshedMedia?.directPath) {
+          url = refreshedMedia.url || url;
+          directPath = refreshedMedia.directPath || directPath;
+          const retryPass = await tryAllDownloadStrategies(url, directPath);
+          if (retryPass.buffer) return retryPass.buffer;
+        }
+
+        // Also try Baileys downloadMediaMessage with syntheticUrl guaranteed present
+        const buf = await downloadMediaMessage(
+          syntheticMsg,
+          'buffer',
+          {},
+          {
+            reuploadRequest: sock.updateMediaMessage,
+            logger: silentLogger,
+          }
+        );
+        const out = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+        if (out.length > 0) return out;
+      } catch {
+        // Continue to next reupload attempt
       }
-    } catch (err) {
-      lastErr = err;
     }
   }
 
-  throw lastErr instanceof Error
-    ? lastErr
-    : new Error('Downloaded view-once media buffer was empty.');
+  throw firstPass.lastErr instanceof Error
+    ? firstPass.lastErr
+    : new Error(
+        'Unable to decrypt view-once media (CDN link may have expired or mediaKey was withheld).'
+      );
 }
 
 function getQuotedContextInfo(msg: WAMessage): proto.IContextInfo | undefined {
@@ -442,6 +788,18 @@ function getQuotedContextInfo(msg: WAMessage): proto.IContextInfo | undefined {
       m = m.viewOnceMessageV2Extension.message;
       continue;
     }
+    if (m.groupMentionedMessage?.message) {
+      m = m.groupMentionedMessage.message;
+      continue;
+    }
+    if (m.groupStatusMessage?.message) {
+      m = m.groupStatusMessage.message;
+      continue;
+    }
+    if (m.groupStatusMessageV2?.message) {
+      m = m.groupStatusMessageV2.message;
+      continue;
+    }
     break;
   }
   if (!m) return undefined;
@@ -450,6 +808,7 @@ function getQuotedContextInfo(msg: WAMessage): proto.IContextInfo | undefined {
     m.extendedTextMessage?.contextInfo ||
     m.imageMessage?.contextInfo ||
     m.videoMessage?.contextInfo ||
+    m.ptvMessage?.contextInfo ||
     m.audioMessage?.contextInfo ||
     m.documentMessage?.contextInfo ||
     m.stickerMessage?.contextInfo ||
@@ -473,8 +832,10 @@ async function handleViewOnceRetrieve(
   ctx: CommandContext,
   sendToOwnerDm: boolean
 ): Promise<void> {
-  if (ctx.chatJid === 'dashboard@local') {
-    const items = configStore.getVaultItems();
+  const store = ctx.store || configStore;
+  const isDashboard = ctx.chatJid === 'dashboard@local';
+  if (isDashboard) {
+    const items = store.getVaultItems();
     if (items.length === 0) {
       await ctx.reply(
         `Reply to a View-Once photo, video, audio, or document in WhatsApp with \`${ctx.prefix}${ctx.commandName}\`, or enable Auto View-Once Capture to populate the Vault.`
@@ -491,6 +852,12 @@ async function handleViewOnceRetrieve(
     return;
   }
 
+  if (ctx.sock) {
+    await ctx.sock
+      .sendMessage(ctx.chatJid, { react: { text: '🐳', key: ctx.msg.key } })
+      .catch(() => {});
+  }
+
   if (!ctx.sock) {
     await ctx.reply('WhatsApp must be connected to retrieve View-Once media.');
     return;
@@ -502,7 +869,7 @@ async function handleViewOnceRetrieve(
 
   if (!quoted && !stanzaId) {
     await ctx.reply(
-      `Reply to a View-Once photo, video, voice note, or file with \`${ctx.prefix}${ctx.commandName}\` to retrieve it.`
+      `🍁 Please reply to a view-once photo, video, voice note, or file with \`${ctx.prefix}${ctx.commandName}\`!`
     );
     return;
   }
@@ -513,7 +880,7 @@ async function handleViewOnceRetrieve(
 
   // 1. Vault cache hit (already decrypted on arrival)
   if (stanzaId) {
-    const vaulted = configStore.getVaultFileByMessageId(stanzaId);
+    const vaulted = store.getVaultFileByMessageId(stanzaId);
     if (vaulted) {
       const buffer = fs.readFileSync(vaulted.filePath);
       const captionLines = [
@@ -525,9 +892,9 @@ async function handleViewOnceRetrieve(
 
       const payload =
         vaulted.item.mediaType === 'image'
-          ? { image: buffer, caption: captionLines }
+          ? { image: buffer, mimetype: vaulted.item.mimetype || 'image/jpeg', caption: captionLines }
           : vaulted.item.mediaType === 'video'
-            ? { video: buffer, caption: captionLines }
+            ? { video: buffer, mimetype: vaulted.item.mimetype || 'video/mp4', caption: captionLines }
             : vaulted.item.mediaType === 'document'
               ? {
                   document: buffer,
@@ -535,7 +902,11 @@ async function handleViewOnceRetrieve(
                   fileName: vaulted.item.filename,
                   caption: captionLines,
                 }
-              : { audio: buffer, mimetype: vaulted.item.mimetype, ptt: false };
+              : {
+                  audio: buffer,
+                  mimetype: vaulted.item.mimetype || 'audio/mp4',
+                  ptt: Boolean(vaulted.item.ptt),
+                };
 
       if (sendToOwnerDm) {
         const sent = await ctx.sendOwnerDm(payload);
@@ -548,9 +919,6 @@ async function handleViewOnceRetrieve(
         }
       } else {
         await ctx.sendToChat(ctx.chatJid, payload, ctx.msg);
-        if (vaulted.item.mediaType === 'audio') {
-          await ctx.reply(captionLines);
-        }
       }
       return;
     }
@@ -575,7 +943,7 @@ async function handleViewOnceRetrieve(
     });
   }
 
-  const diskMeta = stanzaId ? configStore.getRawViewOnceMeta(stanzaId) : null;
+  const diskMeta = stanzaId ? store.getRawViewOnceMeta(stanzaId) : null;
   if (diskMeta) {
     candidates.push({
       extracted: hydrateExtractedFromRecord(diskMeta),
@@ -601,7 +969,75 @@ async function handleViewOnceRetrieve(
     });
   }
 
+  const hasKeyedCandidate = candidates.some((c) =>
+    Boolean(normalizeBinaryField(c.extracted.mediaNode.mediaKey))
+  );
+
+  // 3. If WhatsApp stripped mediaKey from quotedMessage and we didn't have it cached yet,
+  // ask the primary phone for a placeholder resend and wait briefly for messages.upsert to populate cache/disk.
+  if (
+    !hasKeyedCandidate &&
+    stanzaId &&
+    typeof ctx.sock.requestPlaceholderResend === 'function'
+  ) {
+    const ownDigits = new Set(
+      [
+        ctx.sock.user?.id?.split('@')[0]?.split(':')[0]?.replace(/\D/g, ''),
+        (ctx.sock.user as { lid?: string } | undefined)?.lid
+          ?.split('@')[0]
+          ?.split(':')[0]
+          ?.replace(/\D/g, ''),
+      ].filter((d): d is string => Boolean(d))
+    );
+    const quotedPartDigits = contextInfo?.participant
+      ? contextInfo.participant.split('@')[0]?.split(':')[0]?.replace(/\D/g, '')
+      : '';
+    const likelyFromMe = Boolean(quotedPartDigits && ownDigits.has(quotedPartDigits));
+
+    const reqKey: proto.IMessageKey = {
+      remoteJid: ctx.chatJid,
+      id: stanzaId,
+      participant: contextInfo?.participant || undefined,
+      fromMe: likelyFromMe,
+    };
+    ctx.sock.requestPlaceholderResend(reqKey).catch(() => {});
+
+    for (let waitIdx = 0; waitIdx < 15; waitIdx += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const freshCached = ctx.lookupCachedMessage?.(stanzaId);
+      const freshFromCached = freshCached
+        ? extractViewOnceMedia(freshCached.message, true)
+        : null;
+      if (freshFromCached && normalizeBinaryField(freshFromCached.mediaNode.mediaKey)) {
+        candidates.unshift({
+          extracted: freshFromCached,
+          key: freshCached?.key || reqKey,
+        });
+        break;
+      }
+      const freshDiskMeta = store.getRawViewOnceMeta(stanzaId);
+      if (freshDiskMeta) {
+        candidates.unshift({
+          extracted: hydrateExtractedFromRecord(freshDiskMeta),
+          key: {
+            remoteJid: freshDiskMeta.chatJid || ctx.chatJid,
+            id: freshDiskMeta.messageId,
+            participant: freshDiskMeta.participant || contextInfo?.participant || undefined,
+            fromMe: freshDiskMeta.fromMe ?? false,
+          },
+        });
+        break;
+      }
+    }
+  }
+
   if (candidates.length === 0) {
+    if (stanzaId && ctx.isWithheldViewOnce?.(stanzaId)) {
+      await ctx.reply(
+        'WhatsApp withheld this View-Once message from the linked session (`view_once_unavailable_fanout`). If you paired before updating, click *Disconnect & Clear Session* on the dashboard and re-pair once so WhatsApp links as an Android companion.'
+      );
+      return;
+    }
     await ctx.reply(
       'No photo, video, voice note, or document found in the replied message.'
     );
@@ -625,18 +1061,25 @@ async function handleViewOnceRetrieve(
   if (!decryptedBuffer) {
     const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || 'Unknown error');
     ctx.logEvent('error', 'error', `View-Once decrypt failed: ${msg}`);
+    if (/withheld decryption keys|missing mediaKey/i.test(msg)) {
+      await ctx.reply(
+        'Failed to retrieve View-Once media: WhatsApp withheld the decryption key for this message on the linked session. If this session was paired before the Android profile update, click *Disconnect & Clear Session* and re-pair once, then ask for a fresh View-Once.'
+      );
+      return;
+    }
     await ctx.reply(`Failed to retrieve View-Once media: ${msg}`);
     return;
   }
 
-  configStore.incrementViewOnceRecovered();
-  configStore.saveVaultItem({
+  store.incrementViewOnceRecovered();
+  store.saveVaultItem({
     messageId: stanzaId || undefined,
     chatJid: ctx.chatJid,
     senderPhone: senderDigits,
     senderName: ctx.pushName,
     mediaType: usedExtracted.mediaType,
     mimetype: usedExtracted.mimetype,
+    ptt: usedExtracted.ptt,
     caption: usedExtracted.caption,
     buffer: decryptedBuffer,
   });
@@ -650,9 +1093,9 @@ async function handleViewOnceRetrieve(
 
   const payload =
     usedExtracted.mediaType === 'image'
-      ? { image: decryptedBuffer, caption: captionLines }
+      ? { image: decryptedBuffer, mimetype: usedExtracted.mimetype || 'image/jpeg', caption: captionLines }
       : usedExtracted.mediaType === 'video'
-        ? { video: decryptedBuffer, caption: captionLines }
+        ? { video: decryptedBuffer, mimetype: usedExtracted.mimetype || 'video/mp4', caption: captionLines }
         : usedExtracted.mediaType === 'document'
           ? {
               document: decryptedBuffer,
@@ -660,7 +1103,11 @@ async function handleViewOnceRetrieve(
               fileName: usedExtracted.fileName || 'viewonce-file',
               caption: captionLines,
             }
-          : { audio: decryptedBuffer, mimetype: usedExtracted.mimetype, ptt: usedExtracted.ptt };
+          : {
+              audio: decryptedBuffer,
+              mimetype: usedExtracted.mimetype || 'audio/mp4',
+              ptt: usedExtracted.ptt,
+            };
 
   if (sendToOwnerDm) {
     const sent = await ctx.sendOwnerDm(payload);
@@ -673,9 +1120,6 @@ async function handleViewOnceRetrieve(
     }
   } else {
     await ctx.sendToChat(ctx.chatJid, payload, ctx.msg);
-    if (usedExtracted.mediaType === 'audio') {
-      await ctx.reply(captionLines);
-    }
   }
 
   ctx.logEvent(
@@ -690,7 +1134,7 @@ async function handleViewOnceRetrieve(
 export function registerViewOnceCommands(): void {
   commandRegistry.register({
     name: 'vv',
-    aliases: ['viewonce', 'retrieve', 'readvo', 'extractvo'],
+    aliases: ['viewonce', 'retrieve', 'retrive', 'readvo', 'extractvo'],
     category: 'View-Once',
     description: 'Decrypt and reveal a replied View-Once photo, video, voice note, or file',
     usage: 'vv (reply to view-once)',
@@ -711,6 +1155,60 @@ export function registerViewOnceCommands(): void {
   });
 
   commandRegistry.register({
+    name: 'antivv',
+    aliases: ['antiviewonce', 'autovv', 'antivo'],
+    category: 'View-Once',
+    description: 'Turn On/Off automatic View-Once downloader & chat reveal (on / off / dm)',
+    usage: 'antivv <on|off|dm>',
+    ownerOnly: true,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const store = ctx.store || configStore;
+      const mode = (ctx.args[0] || '').trim().toLowerCase();
+      if (mode === 'on' || mode === 'enable' || mode === 'act' || mode === 'chat') {
+        store.updateConfig({
+          autoViewOnce: true,
+          autoViewOnceRevealInChat: true,
+        });
+        ctx.onConfigChanged();
+        await ctx.reply('*AntiViewOnce Successfully Enabled!* Auto-downloading View-Once media into chat & Vault.');
+        return;
+      }
+      if (mode === 'dm' || mode === 'private') {
+        store.updateConfig({
+          autoViewOnce: true,
+          autoViewOnceRevealInChat: false,
+          autoViewOnceForward: true,
+        });
+        ctx.onConfigChanged();
+        await ctx.reply('*AntiViewOnce Private Mode Enabled!* Auto-saving to Vault & forwarding to Owner DM.');
+        return;
+      }
+      if (mode === 'off' || mode === 'disable' || mode === 'deact') {
+        store.updateConfig({
+          autoViewOnce: false,
+          autoViewOnceRevealInChat: false,
+        });
+        ctx.onConfigChanged();
+        await ctx.reply('*AntiViewOnce Successfully Deactivated.*');
+        return;
+      }
+
+      const cfg = ctx.config;
+      await ctx.reply(
+        [
+          `*AntiViewOnce Settings*`,
+          `• Auto-Capture: ${cfg.autoViewOnce ? 'ON' : 'OFF'}`,
+          `• Reveal in Chat: ${cfg.autoViewOnceRevealInChat ? 'ON' : 'OFF'}`,
+          `• Forward to Owner DM: ${cfg.autoViewOnceForward ? 'ON' : 'OFF'}`,
+          ``,
+          `Usage: \`${ctx.prefix}antivv on\` | \`${ctx.prefix}antivv dm\` | \`${ctx.prefix}antivv off\``,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
     name: 'vvstatus',
     category: 'View-Once',
     description: 'Check Auto View-Once retriever status and Vault count',
@@ -723,6 +1221,7 @@ export function registerViewOnceCommands(): void {
         [
           `*View-Once Engine Status*`,
           `• Auto-Retrieve: ${state.config.autoViewOnce ? 'Enabled' : 'Disabled'}`,
+          `• Reveal in Chat: ${state.config.autoViewOnceRevealInChat ? 'Enabled' : 'Disabled'}`,
           `• Forward to Owner DM: ${state.config.autoViewOnceForward ? 'Enabled' : 'Disabled'}`,
           `• Total Recovered: ${state.stats.viewOnceRecovered}`,
           `• Stored in Vault: ${state.vaultCount}`,
@@ -740,9 +1239,9 @@ export function registerViewOnceCommands(): void {
     ownerOnly: true,
     cooldownSec: 2,
     execute: async (ctx) => {
-      configStore.updateConfig({ autoViewOnce: true });
+      (ctx.store || configStore).updateConfig({ autoViewOnce: true, autoViewOnceRevealInChat: true });
       ctx.onConfigChanged();
-      await ctx.reply('Auto View-Once interception is now *ENABLED*.');
+      await ctx.reply('Auto View-Once interception & chat reveal is now *ENABLED*.');
     },
   });
 
@@ -754,7 +1253,7 @@ export function registerViewOnceCommands(): void {
     ownerOnly: true,
     cooldownSec: 2,
     execute: async (ctx) => {
-      configStore.updateConfig({ autoViewOnce: false });
+      (ctx.store || configStore).updateConfig({ autoViewOnce: false, autoViewOnceRevealInChat: false });
       ctx.onConfigChanged();
       await ctx.reply('Auto View-Once interception is now *DISABLED*.');
     },

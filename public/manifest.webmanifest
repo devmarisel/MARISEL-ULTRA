@@ -1,0 +1,30 @@
+{
+  "name": "MARISEL-X ULTRA — Tech Ecosystem",
+  "short_name": "MARISEL-X",
+  "description": "One Platform. Every Technology. Infinite Possibilities. AI tools, WhatsApp Bot Studio, Cloud, CyberLab, AppForge, Community, Academy, Marketplace & Business Suite.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#05080F",
+  "background_color": "#05080F",
+  "categories": ["developer", "productivity", "utilities", "education"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -165,13 +165,19 @@ export function resetPasscodeWithRecovery(code: string, nextPasscode: string): v
   writeStoredAuth(cleanNext);
 }
 
-export function issueAuthToken(): { token: string; expiresAt: number } {
+export interface TokenPayload {
+  exp: number;
+  nonce: string;
+  userId: string;
+  email: string;
+  role: 'admin' | 'user';
+}
+
+export function issueAuthToken(userId: string = 'admin_super_1', email: string = 'affulnana112@gmail.com', role: 'admin' | 'user' = 'admin'): { token: string; expiresAt: number } {
   const expiresAt = Date.now() + TOKEN_TTL_MS;
   const nonce = crypto.randomBytes(12).toString('hex');
-  const payload = Buffer.from(
-    JSON.stringify({ exp: expiresAt, nonce, role: 'admin' }),
-    'utf8'
-  ).toString('base64url');
+  const payloadJson: TokenPayload = { exp: expiresAt, nonce, userId, email, role };
+  const payload = Buffer.from(JSON.stringify(payloadJson), 'utf8').toString('base64url');
   const sig = crypto
     .createHmac('sha256', RUNTIME_SESSION_SECRET)
     .update(payload)
@@ -179,12 +185,12 @@ export function issueAuthToken(): { token: string; expiresAt: number } {
   return { token: `${payload}.${sig}`, expiresAt };
 }
 
-export function verifyAuthToken(token: string | undefined | null): boolean {
-  if (!token || typeof token !== 'string') return false;
+export function verifyAuthToken(token: string | undefined | null): TokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, sig] = parts;
-  if (!payload || !sig) return false;
+  if (!payload || !sig) return null;
 
   const expectedSig = crypto
     .createHmac('sha256', RUNTIME_SESSION_SECRET)
@@ -193,19 +199,19 @@ export function verifyAuthToken(token: string | undefined | null): boolean {
 
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expectedBuf.length) return false;
-  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return false;
+  if (sigBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
 
   try {
     const decoded = JSON.parse(
       Buffer.from(payload, 'base64url').toString('utf8')
-    ) as { exp?: number };
+    ) as TokenPayload;
     if (typeof decoded.exp !== 'number' || Date.now() > decoded.exp) {
-      return false;
+      return null;
     }
-    return true;
+    return decoded;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -299,13 +305,18 @@ export function resolveRequestToken(req: Request): {
   return { token: null, viaCookie: false };
 }
 
+export interface AuthenticatedRequest extends Request {
+  auth?: TokenPayload;
+}
+
 export function requireDashboardAuth(
-  req: Request,
+  req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
 ): void {
   const { token, viaCookie } = resolveRequestToken(req);
-  if (!verifyAuthToken(token)) {
+  const payload = verifyAuthToken(token);
+  if (!payload) {
     res.status(401).json({ error: 'Unauthorized. Please sign in to the dashboard.' });
     return;
   }
@@ -313,5 +324,20 @@ export function requireDashboardAuth(
     res.status(403).json({ error: 'Cross-origin mutation blocked.' });
     return;
   }
+  req.auth = payload;
   next();
+}
+
+export function requireAdminRole(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  requireDashboardAuth(req, res, () => {
+    if (req.auth?.role !== 'admin' && req.auth?.email !== 'affulnana112@gmail.com') {
+      res.status(403).json({ error: 'Forbidden. Administrator privileges required.' });
+      return;
+    }
+    next();
+  });
 }

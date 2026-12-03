@@ -12,17 +12,19 @@ class AntiSpamGuard {
   check(
     senderKey: string,
     commandCooldownSec: number,
-    isOwner: boolean
+    isOwner: boolean,
+    limits?: { antiSpamCooldownSec?: number; antiSpamMaxPerMinute?: number }
   ): { allowed: boolean; waitSeconds?: number; notifyUser?: boolean } {
     if (isOwner) {
       return { allowed: true };
     }
 
-    const config = configStore.getConfig();
+    const fallbackConfig = configStore.getConfig();
     const now = Date.now();
+    const cooldownBase = limits?.antiSpamCooldownSec ?? fallbackConfig.antiSpamCooldownSec;
     const effectiveCooldownMs =
-      Math.max(config.antiSpamCooldownSec, commandCooldownSec) * 1000;
-    const maxPerMin = config.antiSpamMaxPerMinute;
+      Math.max(cooldownBase, commandCooldownSec) * 1000;
+    const maxPerMin = limits?.antiSpamMaxPerMinute ?? fallbackConfig.antiSpamMaxPerMinute;
 
     const record = this.records.get(senderKey) || {
       lastCommandAt: 0,

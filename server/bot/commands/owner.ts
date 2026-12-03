@@ -60,7 +60,7 @@ export function registerOwnerCommands(): void {
       }
 
       try {
-        const updated = configStore.updateConfig({ prefix: nextPrefix });
+        const updated = (ctx.store || configStore).updateConfig({ prefix: nextPrefix });
         ctx.onConfigChanged();
         ctx.logEvent(
           'security',
@@ -138,7 +138,7 @@ export function registerOwnerCommands(): void {
         );
         return;
       }
-      configStore.updateConfig({ autoViewOnce: mode === 'on' });
+      (ctx.store || configStore).updateConfig({ autoViewOnce: mode === 'on' });
       ctx.onConfigChanged();
       await ctx.reply(`Auto View-Once set to *${mode.toUpperCase()}*.`);
     },
@@ -159,7 +159,7 @@ export function registerOwnerCommands(): void {
         );
         return;
       }
-      configStore.updateConfig({ antiDelete: mode === 'on' });
+      (ctx.store || configStore).updateConfig({ antiDelete: mode === 'on' });
       ctx.onConfigChanged();
       await ctx.reply(`Anti-Delete recovery set to *${mode.toUpperCase()}*.`);
     },
@@ -180,7 +180,7 @@ export function registerOwnerCommands(): void {
         );
         return;
       }
-      configStore.updateConfig({ autoStatusView: mode === 'on' });
+      (ctx.store || configStore).updateConfig({ autoStatusView: mode === 'on' });
       ctx.onConfigChanged();
       await ctx.reply(`Auto Status View set to *${mode.toUpperCase()}*.`);
     },
@@ -201,7 +201,7 @@ export function registerOwnerCommands(): void {
         );
         return;
       }
-      configStore.updateConfig({ antiLinkEnabled: mode === 'on' });
+      (ctx.store || configStore).updateConfig({ antiLinkEnabled: mode === 'on' });
       ctx.onConfigChanged();
       await ctx.reply(`Anti-Link guard set to *${mode.toUpperCase()}*.`);
     },
@@ -326,7 +326,7 @@ export function registerOwnerCommands(): void {
     execute: async (ctx) => {
       const mode = (ctx.args[0] || '').toLowerCase();
       const next = mode === 'on' ? true : mode === 'off' ? false : !ctx.config.aiEnabled;
-      configStore.updateConfig({ aiEnabled: next });
+      (ctx.store || configStore).updateConfig({ aiEnabled: next });
       ctx.onConfigChanged();
       await ctx.reply(`Gemini AI Engine is now *${next ? 'ENABLED' : 'DISABLED'}*.`);
     },
@@ -345,7 +345,7 @@ export function registerOwnerCommands(): void {
         choice.includes('lite') || choice === '3.1'
           ? 'gemini-3.1-flash-lite'
           : 'gemini-4-hydrogen';
-      configStore.updateConfig({ aiModel: model });
+      (ctx.store || configStore).updateConfig({ aiModel: model });
       ctx.onConfigChanged();
       await ctx.reply(`Active Gemini model set to \`${model}\`.`);
     },
@@ -364,7 +364,7 @@ export function registerOwnerCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}setpersonality You are a helpful tech advisor.\``);
         return;
       }
-      configStore.updateConfig({ aiPersonality: text });
+      (ctx.store || configStore).updateConfig({ aiPersonality: text });
       ctx.onConfigChanged();
       await ctx.reply('AI personality system instruction updated.');
     },
@@ -395,7 +395,7 @@ export function registerOwnerCommands(): void {
       const mode = (ctx.args[0] || '').toLowerCase();
       const next =
         mode === 'on' ? true : mode === 'off' ? false : !ctx.config.menuImageEnabled;
-      configStore.updateConfig({ menuImageEnabled: next });
+      (ctx.store || configStore).updateConfig({ menuImageEnabled: next });
       ctx.onConfigChanged();
       await ctx.reply(`Menu banner image is now *${next ? 'ENABLED' : 'TEXT ONLY'}*.`);
     },
@@ -414,7 +414,7 @@ export function registerOwnerCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}setcooldown 2\``);
         return;
       }
-      const updated = configStore.updateConfig({ antiSpamCooldownSec: sec });
+      const updated = (ctx.store || configStore).updateConfig({ antiSpamCooldownSec: sec });
       ctx.onConfigChanged();
       await ctx.reply(`Anti-spam cooldown set to *${updated.antiSpamCooldownSec}s*.`);
     },
@@ -433,7 +433,7 @@ export function registerOwnerCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}setratelimit 25\``);
         return;
       }
-      const updated = configStore.updateConfig({ antiSpamMaxPerMinute: val });
+      const updated = (ctx.store || configStore).updateConfig({ antiSpamMaxPerMinute: val });
       ctx.onConfigChanged();
       await ctx.reply(`Rate limit set to *${updated.antiSpamMaxPerMinute} commands/min*.`);
     },
@@ -452,7 +452,7 @@ export function registerOwnerCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}setownername MARISEL DEV\``);
         return;
       }
-      configStore.updateConfig({ ownerName: name });
+      (ctx.store || configStore).updateConfig({ ownerName: name });
       ctx.onConfigChanged();
       await ctx.reply(`Owner name updated to *${name}*.`);
     },
@@ -471,7 +471,7 @@ export function registerOwnerCommands(): void {
         await ctx.reply(`Usage: \`${ctx.prefix}setrepo https://github.com/...\``);
         return;
       }
-      configStore.updateConfig({ repoUrl: url });
+      (ctx.store || configStore).updateConfig({ repoUrl: url });
       ctx.onConfigChanged();
       await ctx.reply(`Repository URL updated to ${url}`);
     },
@@ -485,7 +485,7 @@ export function registerOwnerCommands(): void {
     ownerOnly: true,
     cooldownSec: 3,
     execute: async (ctx) => {
-      const count = configStore.clearVault();
+      const count = (ctx.store || configStore).clearVault();
       ctx.onConfigChanged();
       await ctx.reply(`Cleared ${count} item(s) from the View-Once Vault.`);
     },

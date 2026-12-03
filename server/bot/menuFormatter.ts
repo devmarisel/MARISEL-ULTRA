@@ -14,6 +14,8 @@ export const WHATSAPP_READ_MORE = '\u200e'.repeat(4001);
 export const ALL_CATEGORIES: ReadonlyArray<CommandCategory> = [
   'View-Once',
   'Music & Media',
+  'Automation & Plugins',
+  'Cyber Security',
   'AI',
   'General',
   'Group',
@@ -25,16 +27,18 @@ export const ALL_CATEGORIES: ReadonlyArray<CommandCategory> = [
 ];
 
 const CATEGORY_BADGES: Record<CommandCategory, string> = {
-  'View-Once': '👁️ VIEW-ONCE & PRIVACY',
+  'View-Once': '👁️ VIEW-ONCE & MEDIA VAULT',
   'Music & Media': '🎵 MUSIC & MEDIA DOWNLOADER',
-  AI: '🤖 GEMINI AI & TRANSLATE',
-  General: '⚡ CORE & TELEMETRY',
+  'Automation & Plugins': '🚀 EXTRAORDINARY PLUGINS & AUTOMATION',
+  'Cyber Security': '🛡️ CYBER SECURITY & RESEARCH LAB',
+  AI: '🤖 GEMINI AI & INTELLIGENCE',
+  General: '⚡ CORE & SYSTEM TELEMETRY',
   Group: '🛡️ GROUP ADMINISTRATION',
-  Developer: '💻 DEVELOPER & CRYPTO',
+  Developer: '💻 DEVELOPER & UTILITIES',
   Converters: '🔄 SMART CONVERTERS',
   'Math & Finance': '📐 MATH & FINANCE',
   'Web & Fun': '🌐 LIVE WEB APIS & GAMES',
-  Owner: '👑 OWNER CONTROLS',
+  Owner: '👑 OWNER & PRIVILEGED CONTROLS',
 };
 
 export function formatDuration(ms: number): string {
@@ -54,14 +58,21 @@ export function formatDuration(ms: number): string {
 }
 
 export function getMenuImageBuffer(): Buffer | null {
-  try {
-    if (fs.existsSync(MENU_IMAGE_PATH)) {
-      return fs.readFileSync(MENU_IMAGE_PATH);
+  const candidates = [
+    MENU_IMAGE_PATH,
+    path.resolve(process.cwd(), 'public/pwa-512x512.png'),
+    path.resolve(process.cwd(), 'public/apple-touch-icon.png'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return fs.readFileSync(candidate);
+      }
+    } catch {
+      // Try next candidate
     }
-    return null;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 export function resolveCategoryArg(raw: string | undefined): CommandCategory | null {
@@ -101,6 +112,15 @@ export function resolveCategoryArg(raw: string | undefined): CommandCategory | n
     'web & fun': 'Web & Fun',
     owner: 'Owner',
     system: 'Owner',
+    plugins: 'Automation & Plugins',
+    plugin: 'Automation & Plugins',
+    automation: 'Automation & Plugins',
+    auto: 'Automation & Plugins',
+    extra: 'Automation & Plugins',
+    cyber: 'Cyber Security',
+    cybersecurity: 'Cyber Security',
+    security: 'Cyber Security',
+    sec: 'Cyber Security',
   };
   return aliases[q] || null;
 }
@@ -138,23 +158,24 @@ export function buildMenuText(params: {
 
   if (categoryFilter) {
     const items = commands.filter((c) => c.category === categoryFilter);
-    const pageSize = 40;
+    const pageSize = 45;
     const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
     const safePage = Math.min(Math.max(1, page), totalPages);
     const slice = items.slice((safePage - 1) * pageSize, safePage * pageSize);
 
     const lines = [
-      `┌─❖ ◈ *${config.botName}* ◈`,
-      `│ CATEGORY : ${CATEGORY_BADGES[categoryFilter] || categoryFilter} (${items.length})`,
-      `│ PAGE     : ${safePage} / ${totalPages}`,
-      `│ PREFIX   : [ ${p} ]`,
-      `└─❖`,
+      `┏━━━❖ *${config.botName.toUpperCase()}* ❖━━━`,
+      `┃ CATEGORY : ${CATEGORY_BADGES[categoryFilter] || categoryFilter}`,
+      `┃ COMMANDS : ${items.length} loaded`,
+      `┃ PAGE     : ${safePage} / ${totalPages}`,
+      `┃ PREFIX   : [ ${p} ]`,
+      `┗━━━━━━━━━━━━━━━━━━━━━━`,
       ``,
     ];
 
     for (const cmd of slice) {
-      const tag = cmd.ownerOnly ? ' *(Owner)*' : '';
-      lines.push(`│ ◈ \`${p}${cmd.name}\`${tag} — ${cmd.description}`);
+      const tag = cmd.ownerOnly ? ' 👑 (Owner)' : '';
+      lines.push(`┃ ◈ \`${p}${cmd.name}\`${tag}\n┃   └─ ${cmd.description}`);
     }
 
     if (totalPages > 1) {
@@ -171,51 +192,63 @@ export function buildMenuText(params: {
   const freeRamBytes = os.freemem();
   const totalRamGb = Math.max(1, Math.round(totalRamBytes / 1024 / 1024 / 1024));
   const usedHostPct = Math.round(((totalRamBytes - freeRamBytes) / totalRamBytes) * 100);
-  const speedStr = `${(Math.max(50, latencyMs) / 1000).toFixed(1)}s`;
+  const speedStr = `${(Math.max(50, latencyMs) / 1000).toFixed(2)}s`;
 
   const headerLines: string[] = [
-    `┌─❖ ◈ *${config.botName}* ◈`,
-    `│ OWNER   : ${ownerDisplay}`,
-    `│ USER    : ${userName}`,
-    `│ PREFIX  : [ ${p} ]`,
-    `│ HOST    : Panel (${os.platform()})`,
-    `│ PLUGINS : ${commands.length}`,
-    `│ MODE    : ${config.aiChatbotGlobal ? 'Auto-AI' : 'Public'}`,
-    `│ VERSION : 2.0.0`,
-    `│ UPTIME  : ${formatDuration(uptimeMs)}`,
-    `│ SPEED   : ${speedStr}`,
-    `│ USAGE   : ${rssMb} MB of ${totalRamGb} GB`,
-    `│ RAM     : ${buildRamBar(usedHostPct)}`,
-    `└─❖`,
+    `┏━━━❖ *${config.botName.toUpperCase()} ULTRA* ❖━━━`,
+    `┃ 👤 *OWNER*  : ${ownerDisplay}`,
+    `┃ 👥 *USER*   : ${userName}`,
+    `┃ ⚡ *PREFIX* : [ ${p} ]`,
+    `┃ 🖥️ *HOST*   : Cloud Node (${os.platform()})`,
+    `┃ 📦 *PLUGINS*: ${commands.length} active`,
+    `┃ 🛡️ *MODE*   : ${config.aiChatbotGlobal ? 'Auto-AI Live' : 'Public Secure'}`,
+    `┃ 🚀 *SPEED*  : ${speedStr}`,
+    `┃ ⏱️ *UPTIME* : ${formatDuration(uptimeMs)}`,
+    `┃ 💾 *MEMORY* : ${rssMb} MB / ${totalRamGb} GB`,
+    `┃ 🔋 *RAM*    : ${buildRamBar(usedHostPct)}`,
+    `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━`,
   ];
 
   const categoryBlocks: string[] = [];
+  const compactMode = commands.length > 300;
   for (const cat of ALL_CATEGORIES) {
     const catCmds = commands.filter((c) => c.category === cat);
     if (catCmds.length === 0) continue;
 
     const block: string[] = [
-      `┌──『 *${CATEGORY_BADGES[cat]}* (${catCmds.length}) 』`,
+      `┏━━『 *${CATEGORY_BADGES[cat]}* (${catCmds.length}) 』`,
     ];
 
-    for (const c of catCmds) {
-      const tag = c.ownerOnly ? ' 👑' : '';
-      block.push(`│ ◈ \`${p}${c.name}\`${tag}`);
+    if (compactMode) {
+      for (let i = 0; i < catCmds.length; i += 3) {
+        const row = catCmds
+          .slice(i, i + 3)
+          .map((c) => `${p}${c.name}${c.ownerOnly ? '👑' : ''}`)
+          .join('  ·  ');
+        block.push(`┃ ◈ ${row}`);
+      }
+      block.push(`┃ _Run \`${p}menu ${cat.toLowerCase().split(' ')[0]}\` for descriptions_`);
+    } else {
+      for (const c of catCmds) {
+        const tag = c.ownerOnly ? ' 👑' : '';
+        block.push(`┃ ◈ \`${p}${c.name}\`${tag} — ${c.description}`);
+      }
     }
-    block.push(`└──────────────────────────`);
+    block.push(`┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     categoryBlocks.push(block.join('\n'));
   }
 
   const footerLines = [
     ``,
-    `┌──『 *QUICK GUIDE* 』`,
-    `│ • Reply to View-Once with \`${p}vv\` or \`${p}vv2\``,
-    `│ • Download MP3 song with \`${p}play <song>\``,
-    `│ • Translate anything with \`${p}translate <lang> <text>\``,
-    `│ • Ask Gemini AI with \`${p}ai <prompt>\``,
-    `│ • Command syntax: \`${p}help <command>\``,
-    `└──────────────────────────`,
-    `_⚡ Powered by ${config.botName} · ${config.developer}_`,
+    `┏━━『 *MASTER QUICK GUIDE* 』`,
+    `┃ • View-Once Recovery: Reply \`${p}vv\` or \`${p}vv2\``,
+    `┃ • Full Song + Artwork: \`${p}play <song title>\``,
+    `┃ • AI Assistant Chat: \`${p}ai <prompt>\``,
+    `┃ • Smart Translator: \`${p}translate <lang> <text>\``,
+    `┃ • Category Browser: \`${p}menu <category> [page]\``,
+    `┃ • Search ${commands.length}+ Cmds: \`${p}searchcmd <keyword>\``,
+    `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━`,
+    `_🔥 Powered by ${config.botName} · Developed by ${config.developer}_`,
   ];
 
   const separator = includeReadMore ? `${WHATSAPP_READ_MORE}\n` : '\n\n';

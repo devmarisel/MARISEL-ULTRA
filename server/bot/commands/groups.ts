@@ -1,4 +1,5 @@
 import { commandRegistry, type CommandContext } from '../commandRegistry.ts';
+import { configStore } from '../../config/store.ts';
 
 async function requireGroup(ctx: CommandContext): Promise<boolean> {
   if (!ctx.isGroup) {
@@ -429,6 +430,28 @@ export function registerGroupCommands(): void {
       }
       await ctx.sock.groupRequestParticipantsUpdate(ctx.chatJid, jids, 'reject');
       await ctx.reply(`Rejected ${jids.length} pending join request(s).`);
+    },
+  });
+
+  commandRegistry.register({
+    name: 'autoapprove',
+    category: 'Group',
+    description: 'Toggle automatic approval of new group membership join requests',
+    usage: 'autoapprove <on|off>',
+    ownerOnly: true,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const store = ctx.store || configStore;
+      const mode = (ctx.args[0] || '').toLowerCase();
+      if (mode !== 'on' && mode !== 'off') {
+        const current = store.getConfig().autoApproveMembers;
+        await ctx.reply(`Auto-approve new members is currently *${current ? 'ON' : 'OFF'}*. Use \`${ctx.prefix}autoapprove on\` or \`off\`.`);
+        return;
+      }
+      const enabled = mode === 'on';
+      store.updateConfig({ autoApproveMembers: enabled });
+      ctx.onConfigChanged();
+      await ctx.reply(`Auto-approve new members is now *${enabled ? 'ENABLED' : 'DISABLED'}*.`);
     },
   });
 

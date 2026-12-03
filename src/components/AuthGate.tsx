@@ -1,161 +1,118 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Eye,
-  EyeOff,
-  KeyRound,
-  Lock,
-  ShieldCheck,
-} from 'lucide-react';
+import { useState, type FormEvent } from 'react';
+import { ShieldCheck, Mail, Lock, UserPlus, LogIn, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { AuthStatus } from '../types';
+
+interface AuthenticatedUserInfo {
+  id?: string;
+  userId?: string;
+  email: string;
+  role: 'admin' | 'user';
+}
 
 interface AuthGateProps {
   authStatus: AuthStatus;
-  onAuthenticated: (token: string) => void;
+  onAuthenticated: (token: string, user?: AuthenticatedUserInfo | null) => void;
 }
-
-type AuthViewMode = 'setup' | 'login' | 'recover';
 
 const EMBLEM_SRC = '/src/assets/images/marisel_brand_emblem_1795799722725.jpg';
 
-export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
-  const [mode, setMode] = useState<AuthViewMode>(
-    authStatus.setupRequired ? 'setup' : 'login'
-  );
-  const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
-  const [recoveryCode, setRecoveryCode] = useState('');
-  const [recoveryOtpSent, setRecoveryOtpSent] = useState(false);
-  const [showPasscode, setShowPasscode] = useState(false);
+export function AuthGate({ onAuthenticated }: AuthGateProps) {
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingNotice, setPendingNotice] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
-
-  useEffect(() => {
-    setMode((prev) => {
-      if (prev === 'recover') return 'recover';
-      return authStatus.setupRequired ? 'setup' : 'login';
-    });
-  }, [authStatus.setupRequired]);
-
-  const switchMode = (next: AuthViewMode, infoMessage?: string) => {
-    setMode(next);
-    setError(null);
-    setNotice(infoMessage || null);
-    setPasscode('');
-    setConfirmPasscode('');
-    setRecoveryCode('');
-    setRecoveryOtpSent(false);
-  };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setNotice(null);
+    setPendingNotice(false);
 
-    if (mode === 'setup') {
-      if (passcode.trim().length < 6) {
-        setError('Passcode must be at least 6 characters.');
-        return;
-      }
-      if (passcode !== confirmPasscode) {
-        setError('Passcodes do not match.');
-        return;
-      }
-    }
-
-    if (mode === 'recover' && recoveryOtpSent) {
-      if (recoveryCode.trim().length < 6) {
-        setError('Enter the 6-digit OTP delivered to the owner WhatsApp DM.');
-        return;
-      }
-      if (passcode.trim().length < 6) {
-        setError('New passcode must be at least 6 characters.');
-        return;
-      }
+    if (!email.trim() || !password) {
+      setError('Please enter both email and password.');
+      return;
     }
 
     setSubmitting(true);
     try {
-      if (mode === 'recover' && !recoveryOtpSent) {
-        const res = await fetch('/api/auth/recover-request', {
+      if (mode === 'signup') {
+        const res = await fetch('/api/auth/signup', {
           method: 'POST',
           credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
           },
+          body: JSON.stringify({ email, password }),
         });
         const data = (await res.json()) as {
           ok?: boolean;
-          message?: string;
           error?: string;
+          needsApproval?: boolean;
+          message?: string;
         };
+
         if (!res.ok) {
-          setError(data.error || 'Could not dispatch recovery OTP.');
+          setError(data.error || 'Signup failed.');
           return;
         }
-        setRecoveryOtpSent(true);
-        setNotice(
-          data.message ||
-            'A 6-digit recovery OTP was sent to the owner WhatsApp DM.'
-        );
-        return;
+
+        if (data.needsApproval) {
+          setPendingNotice(true);
+          setNotice(
+            data.message ||
+              'Account created successfully! Please wait for Marisel (Super Admin) to approve your registration.'
+          );
+        } else {
+          // Auto sign in if super admin
+          const loginRes = await fetch('/api/auth/signin', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
+            body: JSON.stringify({ email, password }),
+          });
+          const loginData = (await loginRes.json()) as {
+            token?: string;
+            user?: AuthenticatedUserInfo;
+            error?: string;
+          };
+          if (loginRes.ok && loginData.token) {
+            onAuthenticated(loginData.token, loginData.user ?? null);
+          } else {
+            setMode('signin');
+            setNotice('Account created successfully! Please sign in now.');
+          }
+        }
+      } else {
+        const res = await fetch('/api/auth/signin', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = (await res.json()) as {
+          token?: string;
+          user?: AuthenticatedUserInfo;
+          error?: string;
+        };
+
+        if (!res.ok || !data.token) {
+          setError(data.error || 'Sign in failed.');
+          return;
+        }
+
+        onAuthenticated(data.token, data.user ?? null);
       }
-
-      const endpoint =
-        mode === 'setup'
-          ? '/api/auth/setup'
-          : mode === 'recover'
-            ? '/api/auth/recover-verify'
-            : '/api/auth/login';
-
-      const payload =
-        mode === 'recover'
-          ? { code: recoveryCode, nextPasscode: passcode }
-          : { passcode };
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      const data = (await res.json()) as {
-        token?: string;
-        error?: string;
-        alreadyConfigured?: boolean;
-        setupRequired?: boolean;
-      };
-
-      if (mode === 'setup' && (res.status === 409 || data.alreadyConfigured)) {
-        switchMode(
-          'login',
-          'A dashboard passcode is already configured. Enter your existing passcode below to unlock the console.'
-        );
-        return;
-      }
-
-      if (mode === 'login' && data.setupRequired) {
-        switchMode(
-          'setup',
-          'No passcode is saved yet. Create a new administrator passcode below.'
-        );
-        return;
-      }
-
-      if (!res.ok || !data.token) {
-        setError(data.error || 'Authentication failed.');
-        return;
-      }
-
-      onAuthenticated(data.token);
     } catch {
       setError('Unable to reach server. Please check your connection.');
     } finally {
@@ -165,9 +122,11 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
 
   return (
     <div className="min-h-screen bg-[#090D14] text-slate-100 flex items-center justify-center px-4 py-12">
-      <div className="w-full max-w-md bg-[#101622] border border-white/[0.08] rounded-xl p-8">
+      <div className="w-full max-w-md bg-[#101622] border border-white/[0.08] rounded-2xl p-8 shadow-2xl relative overflow-hidden">
+        <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-emerald-500 via-cyan-500 to-emerald-500" />
+
         <div className="flex items-center gap-4 mb-8">
-          <div className="w-12 h-12 rounded-lg overflow-hidden bg-[#151D2C] border border-white/[0.08] shrink-0 flex items-center justify-center">
+          <div className="w-14 h-14 rounded-xl overflow-hidden bg-[#151D2C] border border-white/[0.08] shrink-0 flex items-center justify-center">
             {!imgFailed ? (
               <img
                 src={EMBLEM_SRC}
@@ -177,194 +136,141 @@ export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
                 className="w-full h-full object-cover"
               />
             ) : (
-              <ShieldCheck className="w-6 h-6 text-emerald-400" />
+              <ShieldCheck className="w-7 h-7 text-emerald-400" />
             )}
           </div>
           <div>
-            <h1 className="text-xl font-semibold tracking-tight text-white">
+            <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
               MARISEL-X ULTRA
             </h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              WhatsApp Multi-Device Console · MARISEL DEV
+              WhatsApp Multi-Device Portal · MARISEL DEV
             </p>
           </div>
         </div>
 
-        <div className="mb-6">
-          <h2 className="text-lg font-medium text-white">
-            {mode === 'setup'
-              ? 'Set Dashboard Admin Passcode'
-              : mode === 'recover'
-                ? 'Recover Dashboard Passcode'
-                : 'Administrator Sign In'}
-          </h2>
-          <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
-            {mode === 'setup'
-              ? 'Create an administrator passcode to protect WhatsApp pairing, View-Once Vault, and bot controls.'
-              : mode === 'recover'
-                ? 'Request a 6-digit recovery code sent privately to your linked WhatsApp owner account.'
-                : 'Enter your administrator passcode to access the live bot control console.'}
-          </p>
+        <div className="flex bg-[#151D2C] p-1 rounded-xl mb-6 border border-white/[0.06]">
+          <button
+            type="button"
+            onClick={() => {
+              setMode('signin');
+              setError(null);
+              setNotice(null);
+              setPendingNotice(false);
+            }}
+            className={`flex-1 py-2 text-xs font-medium rounded-lg transition ${
+              mode === 'signin'
+                ? 'bg-emerald-600 text-white shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('signup');
+              setError(null);
+              setNotice(null);
+              setPendingNotice(false);
+            }}
+            className={`flex-1 py-2 text-xs font-medium rounded-lg transition ${
+              mode === 'signup'
+                ? 'bg-emerald-600 text-white shadow'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Create Account
+          </button>
         </div>
 
+        {error && (
+          <div className="mb-6 bg-rose-500/10 border border-rose-500/20 rounded-xl p-3.5 text-rose-300 text-sm flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+        )}
+
+        {notice && (
+          <div
+            className={`mb-6 border rounded-xl p-3.5 text-sm flex items-start gap-2.5 ${
+              pendingNotice
+                ? 'bg-amber-500/10 border-amber-500/20 text-amber-300'
+                : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+            }`}
+          >
+            {pendingNotice ? (
+              <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            )}
+            <span>{notice}</span>
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="space-y-4">
-          {mode === 'recover' && recoveryOtpSent && (
-            <div>
-              <label
-                htmlFor="recovery-otp"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                6-Digit WhatsApp Recovery OTP
-              </label>
-              <input
-                id="recovery-otp"
-                type="text"
-                inputMode="numeric"
-                maxLength={6}
-                value={recoveryCode}
-                onChange={(e) => setRecoveryCode(e.target.value)}
-                autoFocus
-                required
-                placeholder="123456"
-                className="w-full h-11 bg-[#090D14] border border-white/[0.1] rounded-lg px-3.5 font-mono text-sm tracking-widest text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-              />
-            </div>
-          )}
-
-          {(mode !== 'recover' || recoveryOtpSent) && (
-            <div>
-              <label
-                htmlFor="dashboard-passcode"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                {mode === 'setup'
-                  ? 'New Passcode (min. 6 characters)'
-                  : mode === 'recover'
-                    ? 'New Passcode (min. 6 characters)'
-                    : 'Passcode'}
-              </label>
-              <div className="relative">
-                <input
-                  id="dashboard-passcode"
-                  type={showPasscode ? 'text' : 'password'}
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                  autoFocus={mode !== 'recover'}
-                  required
-                  placeholder="Enter passcode"
-                  className="w-full h-11 bg-[#090D14] border border-white/[0.1] rounded-lg px-3.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPasscode((prev) => !prev)}
-                  aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
-                >
-                  {showPasscode ? (
-                    <EyeOff className="w-4 h-4" />
-                  ) : (
-                    <Eye className="w-4 h-4" />
-                  )}
-                </button>
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+              Email Address
+            </label>
+            <div className="relative">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                <Mail className="w-4 h-4" />
               </div>
-            </div>
-          )}
-
-          {mode === 'setup' && (
-            <div>
-              <label
-                htmlFor="confirm-passcode"
-                className="block text-xs font-medium text-slate-300 mb-1.5"
-              >
-                Confirm Passcode
-              </label>
               <input
-                id="confirm-passcode"
-                type={showPasscode ? 'text' : 'password'}
-                value={confirmPasscode}
-                onChange={(e) => setConfirmPasscode(e.target.value)}
+                type="email"
                 required
-                placeholder="Re-enter passcode"
-                className="w-full h-11 bg-[#090D14] border border-white/[0.1] rounded-lg px-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@domain.com"
+                className="w-full bg-[#151D2C] border border-white/[0.08] rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition"
               />
             </div>
-          )}
+          </div>
 
-          {notice && (
-            <div
-              role="status"
-              className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 leading-relaxed"
-            >
-              {notice}
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+              Password
+            </label>
+            <div className="relative">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-slate-500">
+                <Lock className="w-4 h-4" />
+              </div>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full bg-[#151D2C] border border-white/[0.08] rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition"
+              />
             </div>
-          )}
-
-          {error && (
-            <div
-              role="alert"
-              className="p-3 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-300 leading-relaxed"
-            >
-              {error}
-            </div>
-          )}
+          </div>
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full h-11 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium rounded-lg px-4 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            className="w-full mt-2 py-3 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-50 text-white font-medium rounded-xl text-sm transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/20"
           >
-            {mode === 'recover' ? (
-              <KeyRound className="w-4 h-4" />
+            {submitting ? (
+              <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+            ) : mode === 'signin' ? (
+              <>
+                <LogIn className="w-4 h-4" />
+                Sign In to Dashboard
+              </>
             ) : (
-              <Lock className="w-4 h-4" />
+              <>
+                <UserPlus className="w-4 h-4" />
+                Submit Registration for Approval
+              </>
             )}
-            <span>
-              {submitting
-                ? 'Verifying...'
-                : mode === 'setup'
-                  ? 'Save Passcode & Enter Console'
-                  : mode === 'recover'
-                    ? recoveryOtpSent
-                      ? 'Reset Passcode & Sign In'
-                      : 'Send 6-Digit OTP to Owner DM'
-                    : 'Unlock Console'}
-            </span>
-            {!submitting && <ArrowRight className="w-4 h-4" />}
           </button>
         </form>
 
-        {!authStatus.envManaged && (
-          <div className="mt-5 pt-4 border-t border-white/[0.06] flex items-center justify-between gap-3 text-xs">
-            {mode === 'setup' && (
-              <button
-                type="button"
-                onClick={() => switchMode('login')}
-                className="text-slate-400 hover:text-white transition-colors cursor-pointer"
-              >
-                Already configured? Sign in
-              </button>
-            )}
-            {mode === 'login' && (
-              <button
-                type="button"
-                onClick={() => switchMode('recover')}
-                className="text-slate-400 hover:text-white transition-colors cursor-pointer"
-              >
-                Forgot passcode? Recover via WhatsApp
-              </button>
-            )}
-            {mode === 'recover' && (
-              <button
-                type="button"
-                onClick={() => switchMode('login')}
-                className="text-slate-400 hover:text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Back to Sign In</span>
-              </button>
-            )}
-          </div>
-        )}
+        <div className="mt-6 text-center text-xs text-slate-500">
+          Super Admin: <span className="text-slate-400">affulnana112@gmail.com</span>
+        </div>
       </div>
     </div>
   );

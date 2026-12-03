@@ -16,12 +16,19 @@ import fs from 'fs';
 import NodeCache from 'node-cache';
 import path from 'path';
 import pino from 'pino';
+import QRCode from 'qrcode';
 import { geminiService } from '../ai/gemini.ts';
-import { configStore } from '../config/store.ts';
+import {
+  DEFAULT_TENANT_ID,
+  getConfigStore,
+  sanitizeTenantId,
+  type ConfigStore,
+} from '../config/store.ts';
 import type {
   ActivityLogEntry,
   BotConnectionStatus,
   BotRuntimeState,
+  CommandMediaAttachment,
   LogCategory,
   LogLevel,
   ViewOnceVaultItem,
@@ -41,10 +48,17 @@ import {
   extractViewOnceMedia,
   registerViewOnceCommands,
   toRawViewOnceKeyRecord,
+  validateViewOnceMediaKeys,
 } from './commands/viewonce.ts';
 import { registerWebAndFunCommands } from './commands/webAndFun.ts';
+import { registerExtraordinaryCommands } from './commands/extraordinary.ts';
+import { registerCyberSecurityCommands } from './commands/cyberSecurity.ts';
+import { registerUltraPackA } from './commands/ultraPackA.ts';
+import { registerUltraPackB } from './commands/ultraPackB.ts';
+import { registerUltraPackC } from './commands/ultraPackC.ts';
 
-const AUTH_DIR = path.resolve(process.cwd(), 'auth_info_baileys');
+const LEGACY_AUTH_DIR = path.resolve(process.cwd(), 'auth_info_baileys');
+const AUTH_SESSIONS_ROOT = path.resolve(process.cwd(), 'auth_sessions');
 const MAX_LOGS = 150;
 const MAX_CACHED_MESSAGES = 800;
 const silentLogger = pino({ level: 'silent' });
@@ -69,6 +83,11 @@ registerDeveloperCommands();
 registerConverterCommands();
 registerMathFinanceCommands();
 registerWebAndFunCommands();
+registerExtraordinaryCommands();
+registerCyberSecurityCommands();
+registerUltraPackA();
+registerUltraPackB();
+registerUltraPackC();
 
 function extractDigitsFromJid(jid: string | undefined | null): string {
   if (!jid) return '';
@@ -114,6 +133,18 @@ function unwrapEnvelope(
       current = current.groupStatusMessageV2.message;
       continue;
     }
+    if (current.groupMentionedMessage?.message) {
+      current = current.groupMentionedMessage.message;
+      continue;
+    }
+    if (current.lottieStickerMessage?.message) {
+      current = current.lottieStickerMessage.message;
+      continue;
+    }
+    if (current.statusMentionMessage?.message) {
+      current = current.statusMentionMessage.message;
+      continue;
+    }
     if (current.viewOnceMessage?.message) {
       current = current.viewOnceMessage.message;
       continue;
@@ -149,6 +180,10 @@ function extractMessageText(msg: WAMessage): string {
 }
 
 export class WhatsAppBotManager {
+  public readonly userId: string;
+  public readonly store: ConfigStore;
+  private readonly authDir: string;
+
   private sock: WASocket | null = null;
   private status: BotConnectionStatus = 'disconnected';
   private connectedAt: string | null = null;
@@ -156,6 +191,8 @@ export class WhatsAppBotManager {
   private pairingCode: string | null = null;
   private pairingPhoneNumber: string | null = null;
   private pairingRequestedAt: string | null = null;
+  private qrCode: string | null = null;
+  private qrCodeDataUrl: string | null = null;
   private botJid: string | null = null;
   private botPhone: string | null = null;
   private botPushName: string | null = null;
@@ -166,9 +203,23 @@ export class WhatsAppBotManager {
   private manualDisconnect = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private isConnecting = false;
+  private credsSaveChain: Promise<void> = Promise.resolve();
 
   private logs: ActivityLogEntry[] = [];
   private sentMessageIds = new Set<string>();
+  private withheldViewOnceIds = new Set<string>();
+  private placeholderRetries = new Map<
+    string,
+    {
+      key: proto.IMessageKey;
+      chatJid: string;
+      senderPhone: string;
+      isEphemeral: boolean;
+      attempts: number;
+      maxAttempts: number;
+      timer?: ReturnType<typeof setTimeout>;
+    }
+  >();
   private rawMessagesCache = new Map<string, WAMessage>();
   private msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, useClones: false });
   private mediaCache = new NodeCache({ stdTTL: 60 * 30, useClones: false });
@@ -186,12 +237,77 @@ export class WhatsAppBotManager {
   private stateListeners = new Set<(state: BotRuntimeState) => void>();
   private logListeners = new Set<(entry: ActivityLogEntry) => void>();
   private vaultListeners = new Set<(items: ViewOnceVaultItem[]) => void>();
+  private autoReactConfig: { enabled: boolean; emojis: string[]; keyword: string } = {
+    enabled: false,
+    emojis: ['🔥', '⚡', '❤️', '😂', '🚀'],
+    keyword: '',
+  };
+  private autoApproveInterval: NodeJS.Timeout | null = null;
 
-  constructor() {
+  private stopAutoApproveWatcher() {
+    if (this.autoApproveInterval) {
+      clearInterval(this.autoApproveInterval);
+      this.autoApproveInterval = null;
+    }
+  }
+
+  private startAutoApproveWatcher() {
+    this.stopAutoApproveWatcher();
+    this.autoApproveInterval = setInterval(async () => {
+      const cfg = this.store.getConfig();
+      if (!cfg.autoApproveMembers || this.status !== 'connected' || !this.sock) return;
+      const sock = this.sock;
+      try {
+        const groups = await sock.groupFetchAllParticipating();
+        for (const groupJid of Object.keys(groups)) {
+          try {
+            const reqs = await sock.groupRequestParticipantsList(groupJid);
+            if (reqs && reqs.length > 0) {
+              const jids = reqs.map((p: any) => p.jid).filter(Boolean);
+              if (jids.length > 0) {
+                await sock.groupRequestParticipantsUpdate(groupJid, jids, 'approve');
+                this.addLog('autoapprove', 'success', `Auto-approved ${jids.length} new member(s) in group ${groupJid}`);
+              }
+            }
+          } catch {
+            // Not admin
+          }
+        }
+      } catch {
+        // Ignore fetch error
+      }
+    }, 45000);
+  }
+
+  private migrateLegacyAdminSession(): void {
+    if (this.userId !== DEFAULT_TENANT_ID) return;
+    const legacyCreds = path.join(LEGACY_AUTH_DIR, 'creds.json');
+    const tenantCreds = path.join(this.authDir, 'creds.json');
+    if (fs.existsSync(legacyCreds) && !fs.existsSync(tenantCreds)) {
+      try {
+        fs.mkdirSync(this.authDir, { recursive: true });
+        for (const entry of fs.readdirSync(LEGACY_AUTH_DIR)) {
+          const src = path.join(LEGACY_AUTH_DIR, entry);
+          const dst = path.join(this.authDir, entry);
+          if (fs.statSync(src).isFile()) {
+            fs.copyFileSync(src, dst);
+          }
+        }
+      } catch {
+        // Ignore non-fatal migration errors
+      }
+    }
+  }
+
+  constructor(userId: string = DEFAULT_TENANT_ID) {
+    this.userId = sanitizeTenantId(userId);
+    this.store = getConfigStore(this.userId);
+    this.authDir = path.join(AUTH_SESSIONS_ROOT, this.userId);
+    this.migrateLegacyAdminSession();
     this.addLog(
       'system',
       'info',
-      `${configStore.getConfig().botName} core initialized (${commandRegistry.count()} commands registered)`
+      `${this.store.getConfig().botName} session engine ready for account ${this.userId} (${commandRegistry.count()} commands)`
     );
   }
 
@@ -210,8 +326,68 @@ export class WhatsAppBotManager {
     return () => this.vaultListeners.delete(listener);
   }
 
+  getAutoReactConfig() {
+    return { ...this.autoReactConfig };
+  }
+
+  setAutoReactConfig(patch: { enabled?: boolean; emojis?: string[]; keyword?: string }) {
+    if (typeof patch.enabled === 'boolean') {
+      this.autoReactConfig.enabled = patch.enabled;
+    }
+    if (Array.isArray(patch.emojis) && patch.emojis.length > 0) {
+      this.autoReactConfig.emojis = patch.emojis.slice(0, 12);
+    }
+    if (typeof patch.keyword === 'string') {
+      this.autoReactConfig.keyword = patch.keyword.trim();
+    }
+    return this.getAutoReactConfig();
+  }
+
+  getRecentMessagesForUi(limit = 30) {
+    const entries = Array.from(this.recentMessagesCache.entries()).reverse();
+    return entries.slice(0, Math.min(80, Math.max(1, limit))).map(([id, info]) => ({
+      id,
+      ...info,
+    }));
+  }
+
+  async sendReaction(params: {
+    messageId?: string;
+    chatJid?: string;
+    emoji: string;
+  }): Promise<{ ok: boolean; chatJid: string; emoji: string }> {
+    if (!this.sock || this.status !== 'connected') {
+      throw new Error('WhatsApp bot is not connected.');
+    }
+    const emoji = (params.emoji || '🔥').trim();
+    let targetMsg: WAMessage | undefined;
+    if (params.messageId) {
+      targetMsg = this.rawMessagesCache.get(params.messageId);
+    }
+    if (!targetMsg && params.chatJid) {
+      const all = Array.from(this.rawMessagesCache.values()).reverse();
+      targetMsg = all.find((m) => m.key?.remoteJid === params.chatJid);
+    }
+    if (!targetMsg?.key?.remoteJid) {
+      throw new Error('Target message not found in live session cache yet. Send or receive a message first.');
+    }
+    await this.sock.sendMessage(targetMsg.key.remoteJid, {
+      react: {
+        text: emoji,
+        key: targetMsg.key,
+      },
+    });
+    this.store.incrementMessageSent();
+    this.addLog(
+      'command',
+      'success',
+      `Sent WhatsApp reaction ${emoji} to ${targetMsg.key.remoteJid}`
+    );
+    return { ok: true, chatJid: targetMsg.key.remoteJid, emoji };
+  }
+
   emitVault(): void {
-    const items = configStore.getVaultItems();
+    const items = this.store.getVaultItems();
     for (const listener of this.vaultListeners) {
       try {
         listener(items);
@@ -270,11 +446,11 @@ export class WhatsAppBotManager {
 
   hasRegisteredSession(): boolean {
     try {
-      const credsPath = path.join(AUTH_DIR, 'creds.json');
+      const credsPath = path.join(this.authDir, 'creds.json');
       if (!fs.existsSync(credsPath)) return false;
       const raw = fs.readFileSync(credsPath, 'utf8');
-      const creds = JSON.parse(raw) as { registered?: boolean; me?: unknown };
-      return Boolean(creds.registered || creds.me);
+      const creds = JSON.parse(raw) as { registered?: boolean; me?: { id?: string } };
+      return Boolean(creds.registered === true && creds.me?.id);
     } catch {
       return false;
     }
@@ -282,8 +458,8 @@ export class WhatsAppBotManager {
 
   private clearAuthDirectory(): void {
     try {
-      if (fs.existsSync(AUTH_DIR)) {
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      if (fs.existsSync(this.authDir)) {
+        fs.rmSync(this.authDir, { recursive: true, force: true });
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -300,6 +476,8 @@ export class WhatsAppBotManager {
       pairingCode: this.pairingCode,
       pairingPhoneNumber: this.pairingPhoneNumber,
       pairingRequestedAt: this.pairingRequestedAt,
+      qrCode: this.qrCode,
+      qrCodeDataUrl: this.qrCodeDataUrl,
       botJid: this.botJid,
       botPhone: this.botPhone,
       botPushName: this.botPushName,
@@ -307,13 +485,13 @@ export class WhatsAppBotManager {
       lastDisconnectReason: this.lastDisconnectReason,
       reconnectAttempt: this.reconnectAttempt,
       lastLatencyMs: this.lastLatencyMs,
-      knownChatsCount: configStore.getKnownChats().length,
+      knownChatsCount: this.store.getKnownChats().length,
       activeAiContextsCount: geminiService.getActiveContextCount(),
       totalCommandsCount: commandRegistry.count(),
-      vaultCount: configStore.getVaultItems().length,
+      vaultCount: this.store.getVaultItems().length,
       geminiConfigured: geminiService.isConfigured(),
-      config: configStore.getConfig(),
-      stats: configStore.getStats(),
+      config: this.store.getConfig(),
+      stats: this.store.getStats(),
     };
   }
 
@@ -345,6 +523,8 @@ export class WhatsAppBotManager {
   }
 
   private async teardownSocket(endError?: Error): Promise<void> {
+    this.isConnecting = false;
+    this.stopAutoApproveWatcher();
     if (this.sock) {
       const current = this.sock;
       this.sock = null;
@@ -352,6 +532,9 @@ export class WhatsAppBotManager {
         current.ev.removeAllListeners('connection.update');
         current.ev.removeAllListeners('creds.update');
         current.ev.removeAllListeners('messages.upsert');
+        current.ev.removeAllListeners('messaging-history.set');
+        current.ev.removeAllListeners('messages.update');
+        current.ev.removeAllListeners('group-participants.update');
         await current.end(endError);
       } catch {
         // Ignore teardown error
@@ -367,7 +550,7 @@ export class WhatsAppBotManager {
       return this.sock;
     }
 
-    if (this.isConnecting && this.sock) {
+    if (this.isConnecting && this.sock && !options?.forPairing) {
       return this.sock;
     }
 
@@ -377,11 +560,15 @@ export class WhatsAppBotManager {
     this.emitState();
 
     try {
-      if (!fs.existsSync(AUTH_DIR)) {
-        fs.mkdirSync(AUTH_DIR, { recursive: true });
+      if (!fs.existsSync(this.authDir)) {
+        fs.mkdirSync(this.authDir, { recursive: true });
       }
 
-      const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      await this.credsSaveChain.catch(() => {});
+      const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
+      const isRegistered = Boolean(state.creds.registered && state.creds.me?.id);
+      const usePairingBrowser = Boolean(options?.forPairing) || !isRegistered;
+
       let version: [number, number, number] | undefined;
       try {
         const latest = await fetchLatestBaileysVersion();
@@ -391,6 +578,7 @@ export class WhatsAppBotManager {
       }
 
       await this.teardownSocket(undefined);
+      this.isConnecting = true;
 
       const sock = makeWASocket({
         ...(version ? { version } : {}),
@@ -399,7 +587,10 @@ export class WhatsAppBotManager {
           keys: makeCacheableSignalKeyStore(state.keys, silentLogger),
         },
         logger: silentLogger,
-        browser: Browsers.ubuntu('Chrome'),
+        // Use desktop Chrome during pairing handshake; keep Android Chrome strictly for registered bot socket (fixes late-2026 view-once)
+        browser: usePairingBrowser
+          ? Browsers.ubuntu('Chrome')
+          : Browsers.android('Chrome'),
         markOnlineOnConnect: true,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
@@ -420,7 +611,11 @@ export class WhatsAppBotManager {
 
       this.sock = sock;
 
-      sock.ev.on('creds.update', saveCreds);
+      sock.ev.on('creds.update', () => {
+        this.credsSaveChain = this.credsSaveChain
+          .then(() => saveCreds())
+          .catch(() => {});
+      });
 
       sock.ev.on('connection.update', async (update) => {
         if (this.sock !== sock) return;
@@ -428,12 +623,18 @@ export class WhatsAppBotManager {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr && !sock.authState.creds.registered) {
+          this.qrCode = qr;
+          try {
+            this.qrCodeDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
+          } catch {
+            this.qrCodeDataUrl = null;
+          }
           this.status = 'pairing_required';
           this.emitState();
         }
 
         if (connection === 'connecting') {
-          if (!this.pairingCode) {
+          if (!this.pairingCode && !this.qrCode) {
             this.status = options?.forPairing ? 'pairing_required' : 'connecting';
           }
           this.emitState();
@@ -446,6 +647,8 @@ export class WhatsAppBotManager {
           this.pairingCode = null;
           this.pairingPhoneNumber = null;
           this.pairingRequestedAt = null;
+          this.qrCode = null;
+          this.qrCodeDataUrl = null;
           this.lastError = null;
           this.lastDisconnectReason = null;
           this.reconnectAttempt = 0;
@@ -453,13 +656,20 @@ export class WhatsAppBotManager {
           const me = sock.user;
           this.botJid = me?.id || null;
           this.botPhone = extractDigitsFromJid(me?.id) || null;
-          this.botPushName = me?.name || configStore.getConfig().botName;
+          const cfg = this.store.getConfig();
+          this.botPushName = me?.name || cfg.botName;
+          if (this.botPhone && (!cfg.ownerNumber || this.userId !== DEFAULT_TENANT_ID)) {
+            if (!cfg.ownerNumber) {
+              this.store.updateConfig({ ownerNumber: this.botPhone });
+            }
+          }
 
           this.addLog(
             'connection',
             'success',
             `Connected to WhatsApp Multi-Device (${this.botPhone ? `+${this.botPhone}` : 'Active Session'})`
           );
+          this.startAutoApproveWatcher();
           this.emitState();
         }
 
@@ -508,15 +718,15 @@ export class WhatsAppBotManager {
             return;
           }
 
-          const config = configStore.getConfig();
+          const config = this.store.getConfig();
           const canReconnect =
-            config.autoReconnect &&
-            (isRestartRequired || this.hasRegisteredSession());
+            isRestartRequired ||
+            (config.autoReconnect && this.hasRegisteredSession());
 
           if (canReconnect) {
             this.reconnectAttempt += 1;
             const delayMs = isRestartRequired
-              ? 600
+              ? 1000
               : Math.min(30_000, 1500 * Math.pow(2, this.reconnectAttempt - 1));
             this.status = 'reconnecting';
             this.connectedAt = null;
@@ -566,6 +776,90 @@ export class WhatsAppBotManager {
         }
       });
 
+      sock.ev.on('group-participants.update', async (update) => {
+        if (!this.store.getConfig().autoApproveMembers || this.sock !== sock) return;
+        if (update.action === 'add') {
+          try {
+            const reqs = await sock.groupRequestParticipantsList(update.id);
+            if (reqs && reqs.length > 0) {
+              const jids = reqs.map((p: any) => p.jid).filter(Boolean);
+              if (jids.length > 0) {
+                await sock.groupRequestParticipantsUpdate(update.id, jids, 'approve');
+                this.addLog('autoapprove', 'success', `Auto-approved ${jids.length} member(s) in group ${update.id}`);
+              }
+            }
+          } catch {
+            // Not admin
+          }
+        }
+      });
+
+      sock.ev.on('messaging-history.set', ({ messages }) => {
+        for (const msg of messages) {
+          this.cacheSyncedMessage(msg);
+        }
+      });
+
+      sock.ev.on('messages.update', async (updates) => {
+        for (const item of updates) {
+          if (item.update?.message && item.key) {
+            const fakeMsg = {
+              key: item.key,
+              message: item.update.message,
+            } as WAMessage;
+            this.cacheSyncedMessage(fakeMsg);
+
+            const msgId = item.key.id;
+            if (
+              msgId &&
+              (this.placeholderRetries.has(msgId) || this.withheldViewOnceIds.has(msgId))
+            ) {
+              const chatJid = item.key.remoteJid || '';
+              const senderPhone =
+                extractDigitsFromJid(item.key.participant || chatJid) || 'unknown';
+              const viewOncePayload = this.persistViewOnceKeys(fakeMsg, senderPhone);
+              if (viewOncePayload) {
+                const validation = validateViewOnceMediaKeys(viewOncePayload.mediaNode);
+                if (validation.valid) {
+                  this.cancelPlaceholderRetry(msgId);
+                  const config = this.store.getConfig();
+                  if (config.autoViewOnce) {
+                    try {
+                      const buffer = await decryptViewOnceBuffer(sock, item.key, viewOncePayload);
+                      this.store.incrementViewOnceRecovered();
+                      this.store.saveVaultItem({
+                        messageId: msgId,
+                        chatJid,
+                        senderPhone,
+                        senderName: senderPhone,
+                        mediaType: viewOncePayload.mediaType,
+                        mimetype: viewOncePayload.mimetype,
+                        ptt: viewOncePayload.ptt,
+                        caption: viewOncePayload.caption,
+                        buffer,
+                      });
+                      this.emitVault();
+                      this.emitState();
+                      this.addLog(
+                        'viewonce',
+                        'success',
+                        `Successfully decrypted retransmitted placeholder View-Once ${viewOncePayload.mediaType} (${viewOncePayload.isEphemeral ? 'ephemeral ' : ''}from +${senderPhone})`
+                      );
+                    } catch (decErr) {
+                      this.addLog(
+                        'viewonce',
+                        'warn',
+                        `Failed to decrypt resolved placeholder View-Once: ${decErr}`
+                      );
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      });
+
       return sock;
     } catch (err) {
       this.isConnecting = false;
@@ -586,17 +880,8 @@ export class WhatsAppBotManager {
       );
     }
 
-    if (this.status === 'connected') {
-      throw new Error(
-        'WhatsApp is already connected. Disconnect the current session before pairing a new number.'
-      );
-    }
-
-    if (this.hasRegisteredSession()) {
-      throw new Error(
-        'An existing session is saved. Click "Disconnect & Clear Session" first to pair a different number.'
-      );
-    }
+    this.manualDisconnect = false;
+    this.clearReconnectTimer();
 
     // Start from a fresh auth directory for reliable pairing
     await this.teardownSocket(undefined);
@@ -604,6 +889,8 @@ export class WhatsAppBotManager {
     this.pairingCode = null;
     this.pairingPhoneNumber = cleanNumber;
     this.pairingRequestedAt = new Date().toISOString();
+    this.qrCode = null;
+    this.qrCodeDataUrl = null;
     this.lastError = null;
 
     this.addLog(
@@ -615,12 +902,21 @@ export class WhatsAppBotManager {
     const sock = await this.connect({ forPairing: true });
 
     try {
-      await sock.waitForSocketOpen();
-      // Allow Baileys Noise/QR frame handshake to settle before requesting pairing code
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      // Wait for Baileys WebSocket & Noise handshake to open cleanly
+      await Promise.race([
+        sock.waitForSocketOpen(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Timed out opening WhatsApp WebSocket')), 12_000)
+        ),
+      ]);
 
-      if (sock.authState.creds.registered) {
-        throw new Error('Device is already registered.');
+      // Wait until initial Noise/registration handshake yields QR or settles (~1.2s)
+      const handshakeStart = Date.now();
+      while (!this.qrCode && Date.now() - handshakeStart < 3_000) {
+        if (this.sock !== sock) {
+          throw new Error('Pairing superseded by another request.');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
       }
 
       const rawCode = await sock.requestPairingCode(cleanNumber);
@@ -631,7 +927,7 @@ export class WhatsAppBotManager {
       this.addLog(
         'connection',
         'success',
-        `Pairing code generated for +${cleanNumber}`
+        `Pairing code generated for +${cleanNumber}: ${formattedCode}`
       );
       this.emitState();
       return formattedCode;
@@ -650,13 +946,48 @@ export class WhatsAppBotManager {
     }
   }
 
+  async requestQrCode(): Promise<string> {
+    this.manualDisconnect = false;
+    this.clearReconnectTimer();
+    await this.teardownSocket(undefined);
+    this.clearAuthDirectory();
+    this.pairingCode = null;
+    this.pairingPhoneNumber = null;
+    this.pairingRequestedAt = null;
+    this.qrCode = null;
+    this.qrCodeDataUrl = null;
+    this.lastError = null;
+
+    this.addLog('connection', 'info', 'Generating WhatsApp QR code for camera scan...');
+    await this.connect({ forPairing: true });
+
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        clearInterval(check);
+        if (this.qrCodeDataUrl) {
+          resolve(this.qrCodeDataUrl);
+        } else {
+          reject(new Error('QR Code generation timed out after 15s. Please use Phone Pairing code instead.'));
+        }
+      }, 15000);
+
+      const check = setInterval(() => {
+        if (this.qrCodeDataUrl) {
+          clearTimeout(timeout);
+          clearInterval(check);
+          resolve(this.qrCodeDataUrl);
+        }
+      }, 250);
+    });
+  }
+
   async disconnect(clearSession = false): Promise<void> {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
     this.isConnecting = false;
 
     const currentSock = this.sock;
-    if (clearSession && currentSock) {
+    if (clearSession && currentSock && this.hasRegisteredSession()) {
       try {
         await currentSock.logout('Disconnected from MARISEL-X ULTRA dashboard');
       } catch {
@@ -678,6 +1009,8 @@ export class WhatsAppBotManager {
     this.pairingCode = null;
     this.pairingPhoneNumber = null;
     this.pairingRequestedAt = null;
+    this.qrCode = null;
+    this.qrCodeDataUrl = null;
     this.reconnectAttempt = 0;
     this.lastDisconnectReason = clearSession
       ? 'Logged out and session cleared'
@@ -711,7 +1044,7 @@ export class WhatsAppBotManager {
         if (first) this.sentMessageIds.delete(first);
       }
     }
-    configStore.incrementMessageSent();
+    this.store.incrementMessageSent();
     this.emitState();
   }
 
@@ -719,7 +1052,7 @@ export class WhatsAppBotManager {
     if (!this.sock || this.status !== 'connected') {
       return false;
     }
-    const configuredOwner = configStore.getConfig().ownerNumber;
+    const configuredOwner = this.store.getConfig().ownerNumber;
     const selfDigits = this.botPhone || extractDigitsFromJid(this.sock.user?.id);
     const ownerDigits = configuredOwner || selfDigits;
     if (!ownerDigits) return false;
@@ -760,10 +1093,10 @@ export class WhatsAppBotManager {
       throw new Error('Broadcast message cannot be empty.');
     }
 
-    const targets = configStore.getKnownChats();
+    const targets = this.store.getKnownChats();
     let sent = 0;
     let failed = 0;
-    const config = configStore.getConfig();
+    const config = this.store.getConfig();
     const formatted = `*${config.botName} Broadcast*\n\n${cleanText}`;
 
     for (const jid of targets) {
@@ -783,8 +1116,9 @@ export class WhatsAppBotManager {
     commandName: string;
     outputs: string[];
     durationMs: number;
+    media?: CommandMediaAttachment;
   }> {
-    const config = configStore.getConfig();
+    const config = this.store.getConfig();
     let trimmed = rawInput.trim();
     if (!trimmed) {
       throw new Error('Enter a command to execute (e.g. .ping or calc 24*7).');
@@ -834,6 +1168,7 @@ export class WhatsAppBotManager {
     }
 
     const outputs: string[] = [];
+    let attachedMedia: CommandMediaAttachment | undefined;
     const started = Date.now();
     const virtualJid = 'dashboard@local';
     const dummyMsg = {
@@ -842,6 +1177,8 @@ export class WhatsAppBotManager {
     } as WAMessage;
 
     const ctx: CommandContext = {
+      userId: this.userId,
+      store: this.store,
       sock: this.sock as WASocket,
       msg: dummyMsg,
       chatJid: virtualJid,
@@ -864,13 +1201,16 @@ export class WhatsAppBotManager {
           outputs.push(content.text);
         } else if ('caption' in content && content.caption) {
           outputs.push(content.caption);
-        } else if ('image' in content) {
+        } else if ('image' in content && !attachedMedia) {
           outputs.push('[Generated image attachment ready for WhatsApp dispatch]');
         }
       },
       sendOwnerDm: async () => false,
+      attachMedia: (media) => {
+        attachedMedia = media;
+      },
       getRuntimeState: () => this.getState(),
-      getKnownChats: () => configStore.getKnownChats(),
+      getKnownChats: () => this.store.getKnownChats(),
       lookupCachedMessage: (id) => this.rawMessagesCache.get(id),
       broadcastMessage: (bText) => this.broadcastMessage(bText),
       onConfigChanged: () => {
@@ -883,7 +1223,7 @@ export class WhatsAppBotManager {
 
     await command.execute(ctx);
     const durationMs = Math.max(1, Date.now() - started);
-    configStore.incrementCommandUsed(command.name);
+    this.store.incrementCommandUsed(command.name);
     this.addLog(
       'command',
       'info',
@@ -896,6 +1236,7 @@ export class WhatsAppBotManager {
       commandName: command.name,
       outputs: outputs.length > 0 ? outputs : ['Command executed cleanly.'],
       durationMs,
+      media: attachedMedia,
     };
   }
 
@@ -909,20 +1250,121 @@ export class WhatsAppBotManager {
     }
   }
 
-  private persistViewOnceKeys(msg: WAMessage, senderPhone: string): ReturnType<typeof extractViewOnceMedia> {
+  private queuePlaceholderRetry(
+    sock: WASocket,
+    key: proto.IMessageKey,
+    chatJid: string,
+    senderPhone: string,
+    isEphemeral = false,
+    reason = 'withheld or corrupted'
+  ): void {
+    const msgId = key.id;
+    if (!msgId) return;
+
+    const existing = this.placeholderRetries.get(msgId);
+    const attempt = existing ? existing.attempts + 1 : 1;
+    const maxAttempts = 4;
+
+    if (attempt > maxAttempts) {
+      this.addLog(
+        'viewonce',
+        'warn',
+        `[Placeholder Retry] View-once ${msgId} (+${senderPhone}) reached max retry attempts (${reason})`
+      );
+      this.placeholderRetries.delete(msgId);
+      return;
+    }
+
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+
+    const delays = [0, 2000, 5000, 10000];
+    const delay = delays[attempt - 1] ?? 5000;
+
+    const doRequest = () => {
+      if (typeof sock.requestPlaceholderResend === 'function') {
+        this.addLog(
+          'viewonce',
+          'info',
+          `[Placeholder Resend] Requesting resend for ${isEphemeral ? 'ephemeral ' : ''}view-once ${msgId} (attempt ${attempt}/${maxAttempts})`
+        );
+        sock.requestPlaceholderResend(key).catch((err) => {
+          this.addLog('viewonce', 'warn', `requestPlaceholderResend error: ${err}`);
+        });
+      }
+    };
+
+    if (delay === 0) {
+      doRequest();
+      this.placeholderRetries.set(msgId, {
+        key,
+        chatJid,
+        senderPhone,
+        isEphemeral,
+        attempts: attempt,
+        maxAttempts,
+      });
+    } else {
+      const timer = setTimeout(doRequest, delay);
+      this.placeholderRetries.set(msgId, {
+        key,
+        chatJid,
+        senderPhone,
+        isEphemeral,
+        attempts: attempt,
+        maxAttempts,
+        timer,
+      });
+    }
+  }
+
+  private cancelPlaceholderRetry(msgId: string): void {
+    const existing = this.placeholderRetries.get(msgId);
+    if (existing?.timer) {
+      clearTimeout(existing.timer);
+    }
+    this.placeholderRetries.delete(msgId);
+    this.withheldViewOnceIds.delete(msgId);
+  }
+
+  private persistViewOnceKeys(
+    msg: WAMessage,
+    senderPhone: string
+  ): ReturnType<typeof extractViewOnceMedia> {
     if (!msg.message || !msg.key?.id || !msg.key?.remoteJid) return null;
-    const viewOncePayload = extractViewOnceMedia(msg.message);
+    const isEphemeral = Boolean(
+      msg.message.ephemeralMessage ||
+        (msg.key as { ephemeralExpiration?: number }).ephemeralExpiration ||
+        (msg.message as Record<string, any>).viewOnceMessage?.message?.ephemeralMessage
+    );
+    const viewOncePayload = extractViewOnceMedia(
+      msg.message,
+      Boolean(msg.key.isViewOnce)
+    );
     if (!viewOncePayload) return null;
+
+    const validation = validateViewOnceMediaKeys(viewOncePayload.mediaNode);
     const record = toRawViewOnceKeyRecord({
       messageId: msg.key.id,
       chatJid: msg.key.remoteJid,
       senderPhone,
       participant: msg.key.participant || msg.key.participantAlt || undefined,
       fromMe: Boolean(msg.key.fromMe),
-      extracted: viewOncePayload,
+      extracted: {
+        ...viewOncePayload,
+        isEphemeral: isEphemeral || viewOncePayload.isEphemeral,
+      },
     });
     if (record) {
-      configStore.saveRawViewOnceMeta(record);
+      this.store.saveRawViewOnceMeta(record);
+      if (!validation.valid) {
+        this.addLog(
+          'viewonce',
+          'warn',
+          `Captured view-once keys for ${msg.key.id} (${isEphemeral ? 'ephemeral' : 'standard'}) with warning: ${validation.reason || 'corrupted parameters'}`
+        );
+      }
     }
     return viewOncePayload;
   }
@@ -983,7 +1425,7 @@ export class WhatsAppBotManager {
     sock: WASocket,
     msg: WAMessage
   ): Promise<void> {
-    if (!msg.message || !msg.key) return;
+    if (!msg.key) return;
 
     const msgId = msg.key.id || '';
     if (msgId && this.sentMessageIds.has(msgId)) {
@@ -995,17 +1437,6 @@ export class WhatsAppBotManager {
       return;
     }
 
-    const config = configStore.getConfig();
-
-    // Auto Status View interception
-    if (chatJid === 'status@broadcast') {
-      if (config.autoStatusView && msg.key.id && !msg.key.fromMe) {
-        await sock.readMessages([msg.key]).catch(() => {});
-      }
-      return;
-    }
-
-    const receivedAtMs = Date.now();
     const isGroup = chatJid.endsWith('@g.us');
     const rawSenderJid = isGroup
       ? msg.key.participant || msg.key.participantAlt || chatJid
@@ -1017,6 +1448,45 @@ export class WhatsAppBotManager {
       extractDigitsFromJid(rawSenderJid) ||
       'unknown';
 
+    if (!msg.message) {
+      const stubParams: string[] = Array.isArray(msg.messageStubParameters)
+        ? msg.messageStubParameters
+        : [];
+      const isWithheldStub =
+        msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT ||
+        Boolean(msg.key.isViewOnce) ||
+        stubParams.some((p: string) => /absent|view_once|unavailable/i.test(String(p)));
+
+      if (isWithheldStub && msgId) {
+        this.withheldViewOnceIds.add(msgId);
+        if (this.withheldViewOnceIds.size > 500) {
+          const first = this.withheldViewOnceIds.values().next().value;
+          if (first) this.withheldViewOnceIds.delete(first);
+        }
+        this.queuePlaceholderRetry(
+          sock,
+          msg.key,
+          chatJid,
+          senderPhone,
+          Boolean(msg.key.isViewOnce),
+          stubParams.join(', ') || 'CIPHERTEXT'
+        );
+      }
+      return;
+    }
+
+    const config = this.store.getConfig();
+
+    // Auto Status View interception
+    if (chatJid === 'status@broadcast') {
+      if (config.autoStatusView && msg.key.id && !msg.key.fromMe) {
+        await sock.readMessages([msg.key]).catch(() => {});
+      }
+      return;
+    }
+
+    const receivedAtMs = Date.now();
+
     // Active Anti-Delete recovery on revoked messages
     const protocolMsg = msg.message.protocolMessage;
     if (
@@ -1027,7 +1497,7 @@ export class WhatsAppBotManager {
       if (config.antiDelete && !msg.key.fromMe) {
         const recovered = this.recentMessagesCache.get(protocolMsg.key.id);
         if (recovered) {
-          configStore.incrementDeletedRecovered();
+          this.store.incrementDeletedRecovered();
           const notice = [
             `*Anti-Delete Recovered — ${config.botName}*`,
             `• Sender: +${recovered.senderPhone} (${recovered.pushName})`,
@@ -1063,6 +1533,21 @@ export class WhatsAppBotManager {
 
     // Persist View-Once decryption keys to disk immediately (so manual .vv works even after restarts)
     const viewOncePayload = this.persistViewOnceKeys(msg, senderPhone);
+    if (viewOncePayload) {
+      const validation = validateViewOnceMediaKeys(viewOncePayload.mediaNode);
+      if (!validation.valid) {
+        this.queuePlaceholderRetry(
+          sock,
+          msg.key,
+          chatJid,
+          senderPhone,
+          Boolean(viewOncePayload.isEphemeral),
+          validation.reason || 'corrupted media keys'
+        );
+      } else if (msgId) {
+        this.cancelPlaceholderRetry(msgId);
+      }
+    }
     if (viewOncePayload && config.autoViewOnce && (!msg.key.fromMe || isSelfChat)) {
       try {
         const buffer = await decryptViewOnceBuffer(
@@ -1070,14 +1555,15 @@ export class WhatsAppBotManager {
           msg.key,
           viewOncePayload
         );
-        configStore.incrementViewOnceRecovered();
-        configStore.saveVaultItem({
+        this.store.incrementViewOnceRecovered();
+        this.store.saveVaultItem({
           messageId: msgId || undefined,
           chatJid,
           senderPhone,
           senderName: msg.pushName || senderPhone,
           mediaType: viewOncePayload.mediaType,
           mimetype: viewOncePayload.mimetype,
+          ptt: viewOncePayload.ptt,
           caption: viewOncePayload.caption,
           buffer,
         });
@@ -1089,7 +1575,65 @@ export class WhatsAppBotManager {
           senderPhone
         );
 
-        if (config.autoViewOnceForward) {
+        const buildMediaPayload = (captionText: string): AnyMessageContent =>
+          viewOncePayload.mediaType === 'image'
+            ? {
+                image: buffer,
+                mimetype: viewOncePayload.mimetype || 'image/jpeg',
+                caption: captionText,
+              }
+            : viewOncePayload.mediaType === 'video'
+              ? {
+                  video: buffer,
+                  mimetype: viewOncePayload.mimetype || 'video/mp4',
+                  caption: captionText,
+                }
+              : viewOncePayload.mediaType === 'document'
+                ? {
+                    document: buffer,
+                    mimetype: viewOncePayload.mimetype,
+                    fileName: viewOncePayload.fileName || 'viewonce-file',
+                    caption: captionText,
+                  }
+                : {
+                    audio: buffer,
+                    mimetype: viewOncePayload.mimetype || 'audio/mp4',
+                    ptt: viewOncePayload.ptt,
+                  };
+
+        if (config.autoViewOnceRevealInChat) {
+          const revealCaption = [
+            `*AntiViewOnce Recovered — ${config.botName}*`,
+            `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
+            `• Sender: +${senderPhone} (${msg.pushName || 'Unknown'})`,
+            ...(viewOncePayload.caption ? [`• Caption: ${viewOncePayload.caption}`] : []),
+          ].join('\n');
+
+          const revealMsg = buildMediaPayload(revealCaption);
+          const detectedQuoteStub: WAMessage = {
+            key: { ...msg.key },
+            message: { conversation: '```[VIEWONCE DETECTED] downloading!```' },
+          };
+
+          try {
+            await this.sendSafeMessage(sock, chatJid, revealMsg, detectedQuoteStub);
+          } catch {
+            await this.sendSafeMessage(sock, chatJid, revealMsg, msg).catch(async () => {
+              await this.sendSafeMessage(sock, chatJid, revealMsg);
+            });
+          }
+        }
+
+        const ownerTargetDigits = config.ownerNumber || botOwnPhone;
+        const chatDigits = extractDigitsFromJid(chatJid);
+        const alreadyRevealedInOwnerChat = Boolean(
+          config.autoViewOnceRevealInChat &&
+            !isGroup &&
+            ownerTargetDigits &&
+            chatDigits === ownerTargetDigits
+        );
+
+        if (config.autoViewOnceForward && !alreadyRevealedInOwnerChat) {
           const forwardCaption = [
             `*Auto View-Once Captured — ${config.botName}*`,
             `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
@@ -1100,24 +1644,7 @@ export class WhatsAppBotManager {
               : []),
           ].join('\n');
 
-          const mediaMsg: AnyMessageContent =
-            viewOncePayload.mediaType === 'image'
-              ? { image: buffer, caption: forwardCaption }
-              : viewOncePayload.mediaType === 'video'
-                ? { video: buffer, caption: forwardCaption }
-                : viewOncePayload.mediaType === 'document'
-                  ? {
-                      document: buffer,
-                      mimetype: viewOncePayload.mimetype,
-                      fileName: viewOncePayload.fileName || 'viewonce-file',
-                      caption: forwardCaption,
-                    }
-                  : {
-                      audio: buffer,
-                      mimetype: viewOncePayload.mimetype,
-                      ptt: viewOncePayload.ptt,
-                    };
-          await this.sendOwnerDm(mediaMsg);
+          await this.sendOwnerDm(buildMediaPayload(forwardCaption));
         }
         this.emitState();
       } catch (err) {
@@ -1143,8 +1670,8 @@ export class WhatsAppBotManager {
       (Boolean(botOwnPhone) && senderPhone === botOwnPhone && Boolean(msg.key.fromMe));
 
     if (!msg.key.fromMe) {
-      configStore.incrementMessageReceived();
-      configStore.recordKnownChat(chatJid);
+      this.store.incrementMessageReceived();
+      this.store.recordKnownChat(chatJid);
       this.emitState();
     }
 
@@ -1204,9 +1731,13 @@ export class WhatsAppBotManager {
       }
 
       const rateCheck = antiSpamGuard.check(
-        senderPhone || chatJid,
+        `${this.userId}:${senderPhone || chatJid}`,
         command.cooldownSec,
-        isOwner
+        isOwner,
+        {
+          antiSpamCooldownSec: config.antiSpamCooldownSec,
+          antiSpamMaxPerMinute: config.antiSpamMaxPerMinute,
+        }
       );
       if (!rateCheck.allowed) {
         if (rateCheck.notifyUser) {
@@ -1218,6 +1749,8 @@ export class WhatsAppBotManager {
       }
 
       const ctx: CommandContext = {
+        userId: this.userId,
+        store: this.store,
         sock,
         msg,
         chatJid,
@@ -1237,8 +1770,9 @@ export class WhatsAppBotManager {
           this.sendSafeMessage(sock, targetJid, content, quoted),
         sendOwnerDm: (content) => this.sendOwnerDm(content),
         getRuntimeState: () => this.getState(),
-        getKnownChats: () => configStore.getKnownChats(),
+        getKnownChats: () => this.store.getKnownChats(),
         lookupCachedMessage: (id) => this.rawMessagesCache.get(id),
+        isWithheldViewOnce: (id) => this.withheldViewOnceIds.has(id),
         broadcastMessage: (bText) => this.broadcastMessage(bText),
         onConfigChanged: () => {
           this.emitState();
@@ -1251,7 +1785,7 @@ export class WhatsAppBotManager {
       try {
         await command.execute(ctx);
         this.lastLatencyMs = Math.max(1, Date.now() - receivedAtMs);
-        configStore.incrementCommandUsed(command.name);
+        this.store.incrementCommandUsed(command.name);
         this.addLog(
           'command',
           'info',
@@ -1272,23 +1806,48 @@ export class WhatsAppBotManager {
       return;
     }
 
-    // Contextual AI Chatbot auto-reply (non-command messages)
+    // Contextual Auto-Reactor & AI Chatbot auto-reply (non-command messages)
     if (msg.key.fromMe) return;
+
+    if (this.autoReactConfig.enabled && this.autoReactConfig.emojis.length > 0) {
+      const kw = this.autoReactConfig.keyword.toLowerCase();
+      if (!kw || text.toLowerCase().includes(kw)) {
+        const chosenEmoji =
+          this.autoReactConfig.emojis[
+            crypto.randomInt(0, this.autoReactConfig.emojis.length)
+          ];
+        void sock
+          .sendMessage(chatJid, {
+            react: { text: chosenEmoji, key: msg.key },
+          })
+          .catch(() => {});
+      }
+    }
+
     if (!config.aiEnabled) return;
 
-    const chatbotActive = configStore.isChatbotEnabledForChat(chatJid, isGroup);
+    const chatbotActive = this.store.isChatbotEnabledForChat(chatJid, isGroup);
 
     if (!chatbotActive) return;
 
-    const aiRateCheck = antiSpamGuard.check(`ai:${senderPhone}`, 2, isOwner);
+    const aiRateCheck = antiSpamGuard.check(
+      `${this.userId}:ai:${senderPhone}`,
+      2,
+      isOwner,
+      {
+        antiSpamCooldownSec: config.antiSpamCooldownSec,
+        antiSpamMaxPerMinute: config.antiSpamMaxPerMinute,
+      }
+    );
     if (!aiRateCheck.allowed) return;
 
     try {
       await sock.sendPresenceUpdate('composing', chatJid);
       const aiReply = await geminiService.generateReply(chatJid, text, {
         useContext: true,
+        userId: this.userId,
       });
-      configStore.incrementAiReply();
+      this.store.incrementAiReply();
       this.addLog(
         'ai',
         'info',
@@ -1305,4 +1864,80 @@ export class WhatsAppBotManager {
   }
 }
 
-export const whatsappManager = new WhatsAppBotManager();
+type SocketEmitter = {
+  to: (room: string) => { emit: (event: string, payload: unknown) => void };
+};
+
+const managerPool = new Map<string, WhatsAppBotManager>();
+let socketIoServer: SocketEmitter | null = null;
+
+function bindSocketListeners(mgr: WhatsAppBotManager): void {
+  const room = `user:${mgr.userId}`;
+  mgr.onStateChange((state) => {
+    socketIoServer?.to(room).emit('bot:state', state);
+  });
+  mgr.onLog((entry) => {
+    socketIoServer?.to(room).emit('bot:log', entry);
+  });
+  mgr.onVaultChange((items) => {
+    socketIoServer?.to(room).emit('bot:vault', items);
+  });
+}
+
+export function setSocketIoServer(io: SocketEmitter): void {
+  socketIoServer = io;
+}
+
+export function getWhatsAppManager(userId?: string | null): WhatsAppBotManager {
+  const safeId = sanitizeTenantId(userId || DEFAULT_TENANT_ID);
+  let mgr = managerPool.get(safeId);
+  if (!mgr) {
+    mgr = new WhatsAppBotManager(safeId);
+    bindSocketListeners(mgr);
+    managerPool.set(safeId, mgr);
+  }
+  return mgr;
+}
+
+export async function initializeAllWhatsAppSessionsOnBoot(): Promise<void> {
+  const discovered = new Set<string>([DEFAULT_TENANT_ID]);
+  try {
+    if (fs.existsSync(AUTH_SESSIONS_ROOT)) {
+      for (const entry of fs.readdirSync(AUTH_SESSIONS_ROOT)) {
+        const creds = path.join(AUTH_SESSIONS_ROOT, entry, 'creds.json');
+        if (fs.existsSync(creds)) {
+          discovered.add(sanitizeTenantId(entry));
+        }
+      }
+    }
+  } catch {
+    // Ignore scan failure
+  }
+
+  for (const tenantId of discovered) {
+    const mgr = getWhatsAppManager(tenantId);
+    if (mgr.hasRegisteredSession() || tenantId === DEFAULT_TENANT_ID) {
+      await mgr.initializeOnBoot().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        mgr.addLog('error', 'error', `Boot restore failed: ${msg}`);
+      });
+    }
+  }
+}
+
+export function getAllActiveManagerStats(): Array<{
+  userId: string;
+  status: BotConnectionStatus;
+  botPhone: string | null;
+}> {
+  return Array.from(managerPool.values()).map((m) => {
+    const st = m.getState();
+    return {
+      userId: m.userId,
+      status: st.status,
+      botPhone: st.botPhone,
+    };
+  });
+}
+
+export const whatsappManager = getWhatsAppManager(DEFAULT_TENANT_ID);

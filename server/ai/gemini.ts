@@ -1,5 +1,5 @@
 import { GoogleGenAI, type Content } from '@google/genai';
-import { configStore } from '../config/store.ts';
+import { getConfigStore } from '../config/store.ts';
 
 const MAX_HISTORY_MESSAGES = 16;
 
@@ -34,18 +34,35 @@ class GeminiService {
     return this.client;
   }
 
-  getActiveContextCount(): number {
-    return this.chatHistories.size;
+  getActiveContextCount(userId?: string): number {
+    if (!userId) return this.chatHistories.size;
+    const prefix = `${userId}:`;
+    let count = 0;
+    for (const k of this.chatHistories.keys()) {
+      if (k.startsWith(prefix)) count += 1;
+    }
+    return count;
   }
 
   clearContext(chatJid: string): boolean {
     return this.chatHistories.delete(chatJid);
   }
 
-  clearAllContexts(): number {
-    const count = this.chatHistories.size;
-    this.chatHistories.clear();
-    return count;
+  clearAllContexts(userId?: string): number {
+    if (!userId) {
+      const count = this.chatHistories.size;
+      this.chatHistories.clear();
+      return count;
+    }
+    const prefix = `${userId}:`;
+    let cleared = 0;
+    for (const k of Array.from(this.chatHistories.keys())) {
+      if (k.startsWith(prefix)) {
+        this.chatHistories.delete(k);
+        cleared += 1;
+      }
+    }
+    return cleared;
   }
 
   private appendTurn(chatJid: string, userText: string, modelText: string): void {
@@ -78,9 +95,17 @@ class GeminiService {
   async generateReply(
     chatJid: string,
     prompt: string,
-    options?: { useContext?: boolean }
+    options?: {
+      useContext?: boolean;
+      systemInstruction?: string;
+      temperature?: number;
+      maxOutputTokens?: number;
+      model?: string;
+      userId?: string;
+    }
   ): Promise<string> {
-    const config = configStore.getConfig();
+    const store = getConfigStore(options?.userId);
+    const config = store.getConfig();
     if (!config.aiEnabled) {
       throw new Error('AI engine is currently disabled by the owner.');
     }
@@ -90,23 +115,30 @@ class GeminiService {
       throw new Error('Prompt cannot be empty.');
     }
 
+    const contextKey = options?.userId ? `${options.userId}:${chatJid}` : chatJid;
     const ai = this.getClient();
     const useContext = options?.useContext ?? true;
-    const history = useContext ? this.chatHistories.get(chatJid) || [] : [];
+    const history = useContext ? this.chatHistories.get(contextKey) || [] : [];
 
+    const chosenModel = options?.model?.trim() || config.aiModel;
     const modelsToTry =
-      config.aiModel === 'gemini-4-hydrogen'
+      chosenModel === 'gemini-4-hydrogen'
         ? (['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const)
-        : ([config.aiModel] as const);
+        : ([chosenModel, 'gemini-4-hydrogen'] as const);
 
     let lastError: unknown;
     for (const modelName of modelsToTry) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
+          const isGemini4 = modelName.startsWith('gemini-4-');
           const chat = ai.chats.create({
             model: modelName,
             config: {
-              systemInstruction: config.aiPersonality,
+              systemInstruction: options?.systemInstruction?.trim() || config.aiPersonality,
+              ...(!isGemini4 && typeof options?.temperature === 'number'
+                ? { temperature: options.temperature }
+                : {}),
+              ...(typeof options?.maxOutputTokens === 'number' ? { maxOutputTokens: options.maxOutputTokens } : {}),
             },
             history,
           });
@@ -121,7 +153,7 @@ class GeminiService {
           }
 
           if (useContext) {
-            this.appendTurn(chatJid, cleanPrompt, replyText);
+            this.appendTurn(contextKey, cleanPrompt, replyText);
           }
           return replyText;
         } catch (err) {

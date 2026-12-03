@@ -41,6 +41,9 @@ export function SettingsTab({
   const [antiLinkEnabled, setAntiLinkEnabled] = useState(
     state.config.antiLinkEnabled
   );
+  const [autoApproveMembers, setAutoApproveMembers] = useState(
+    state.config.autoApproveMembers
+  );
 
   const [savingConfig, setSavingConfig] = useState(false);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
@@ -66,6 +69,7 @@ export function SettingsTab({
     setAntiDelete(state.config.antiDelete);
     setAutoStatusView(state.config.autoStatusView);
     setAntiLinkEnabled(state.config.antiLinkEnabled);
+    setAutoApproveMembers(state.config.autoApproveMembers);
   }, [state.config]);
 
   const handleSaveConfig = async (e: FormEvent) => {
@@ -88,6 +92,7 @@ export function SettingsTab({
         antiDelete,
         autoStatusView,
         antiLinkEnabled,
+        autoApproveMembers,
       });
       setConfigMsg('Bot and owner configuration updated.');
     } catch (err) {
@@ -180,6 +185,14 @@ export function SettingsTab({
       checked: antiLinkEnabled,
       onToggle: () => setAntiLinkEnabled((v) => !v),
       activeLabel: 'Protected',
+      offLabel: 'Off',
+    },
+    {
+      label: 'Auto Approve New Members',
+      desc: 'Automatically approve pending group join requests',
+      checked: autoApproveMembers,
+      onToggle: () => setAutoApproveMembers((v) => !v),
+      activeLabel: 'Auto-Approving',
       offLabel: 'Off',
     },
   ];
@@ -419,16 +432,13 @@ export function SettingsTab({
             </button>
           </div>
 
-          {authStatus.envManaged ? (
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Dashboard passcode is managed via the{' '}
-              <span className="font-mono text-slate-200">
-                DASHBOARD_PASSCODE
-              </span>{' '}
-              environment variable. Update it in your hosting Secrets panel to
-              rotate credentials.
+          <div className="bg-[#151D2C] border border-white/[0.08] rounded-xl p-4 text-xs text-slate-300 space-y-1">
+            <p className="font-medium text-white">Signed in Account</p>
+            <p className="text-slate-400 font-mono">{authStatus.user?.email || 'Admin User'}</p>
+            <p className="text-[11px] text-slate-500">
+              Role: <span className="text-emerald-400">{authStatus.user?.role || 'admin'}</span>
             </p>
-          ) : (
+          </div>
             <form onSubmit={handleSavePasscode} className="space-y-3">
               <div>
                 <label
@@ -483,7 +493,6 @@ export function SettingsTab({
                 {savingPass ? 'Updating...' : 'Update Passcode'}
               </button>
             </form>
-          )}
         </section>
       </div>
     </div>

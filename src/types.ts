@@ -45,9 +45,11 @@ export interface BotConfig {
   aiChatbotGlobal: boolean;
   autoViewOnce: boolean;
   autoViewOnceForward: boolean;
+  autoViewOnceRevealInChat: boolean;
   antiDelete: boolean;
   autoStatusView: boolean;
   antiLinkEnabled: boolean;
+  autoApproveMembers: boolean;
 }
 
 export interface BotStats {
@@ -68,6 +70,7 @@ export interface ViewOnceVaultItem {
   senderName: string;
   mediaType: 'image' | 'video' | 'audio' | 'document';
   mimetype: string;
+  ptt?: boolean;
   caption: string;
   sizeBytes: number;
   filename: string;
@@ -81,6 +84,8 @@ export interface BotRuntimeState {
   pairingCode: string | null;
   pairingPhoneNumber: string | null;
   pairingRequestedAt: string | null;
+  qrCode?: string | null;
+  qrCodeDataUrl?: string | null;
   botJid: string | null;
   botPhone: string | null;
   botPushName: string | null;
@@ -101,6 +106,8 @@ export type CommandCategory =
   | 'General'
   | 'View-Once'
   | 'Music & Media'
+  | 'Automation & Plugins'
+  | 'Cyber Security'
   | 'Group'
   | 'AI'
   | 'Developer'
@@ -120,17 +127,46 @@ export interface CommandItem {
   usageCount: number;
 }
 
+export interface CommandMediaAttachment {
+  type: 'audio' | 'image';
+  url: string;
+  downloadUrl?: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+  durationSec?: number;
+  isFullTrack?: boolean;
+  source?: string;
+}
+
+
 export interface AuthStatus {
-  setupRequired: boolean;
-  envManaged: boolean;
   authenticated: boolean;
+  user: {
+    userId: string;
+    email: string;
+    role: 'admin' | 'user';
+  } | null;
 }
 
 export type DashboardTab =
   | 'overview'
+  | 'appforge-cloud'
+  | 'community-academy'
+  | 'business-games-api'
   | 'pairing'
+  | 'ultra-hub'
+  | 'tools-studio'
+  | 'music-studio'
+  | 'movie-studio'
   | 'vault'
   | 'commands'
   | 'ai'
+  | 'ai-sandbox'
+  | 'scheduler'
+  | 'integrations'
   | 'broadcast'
-  | 'settings';
+  | 'settings'
+  | 'admin'
+  | 'ai-dev-copilot';

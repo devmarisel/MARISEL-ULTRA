@@ -12,7 +12,9 @@ import type {
   BotRuntimeState,
   CommandCategory,
   CommandItem,
+  CommandMediaAttachment,
 } from '../types';
+import { CommandMediaCard } from './CommandMediaCard';
 
 interface CommandsTabProps {
   state: BotRuntimeState;
@@ -21,6 +23,7 @@ interface CommandsTabProps {
     commandName: string;
     outputs: string[];
     durationMs: number;
+    media?: CommandMediaAttachment;
   }>;
 }
 
@@ -30,6 +33,8 @@ const CATEGORIES: ReadonlyArray<'All' | CommandCategory> = [
   'All',
   'View-Once',
   'Music & Media',
+  'Automation & Plugins',
+  'Cyber Security',
   'AI',
   'General',
   'Group',
@@ -59,6 +64,7 @@ export function CommandsTab({
     commandName: string;
     outputs: string[];
     durationMs: number;
+    media?: CommandMediaAttachment;
   } | null>(null);
 
   const categoryCounts = useMemo(() => {
@@ -134,18 +140,18 @@ export function CommandsTab({
             <p className="text-xs text-slate-400 mt-0.5">
               Execute any command directly from the console (e.g.{' '}
               <code className="font-mono text-emerald-400">
-                {prefix}calc (18*4)+7
+                {prefix}play The Weeknd Blinding Lights
               </code>
               ,{' '}
               <code className="font-mono text-emerald-400">
-                {prefix}convert 42.2 km mi
+                {prefix}sslcheck github.com
               </code>
               ,{' '}
               <code className="font-mono text-emerald-400">
                 {prefix}vvstatus
               </code>
               ,{' '}
-              <code className="font-mono text-emerald-400">{prefix}uuid</code>).
+              <code className="font-mono text-emerald-400">{prefix}uuidv4</code>).
             </p>
           </div>
           <span className="text-xs font-mono text-slate-400 shrink-0">
@@ -197,6 +203,7 @@ export function CommandsTab({
                 {out}
               </pre>
             ))}
+            {runResult.media && <CommandMediaCard media={runResult.media} />}
           </div>
         )}
       </section>

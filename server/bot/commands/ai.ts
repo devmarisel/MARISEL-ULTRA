@@ -114,8 +114,9 @@ async function runGeminiTask(
     const fullPrompt = `${instruction}\n\nUser input:\n${input}`;
     const answer = await geminiService.generateReply(ctx.chatJid, fullPrompt, {
       useContext,
+      userId: ctx.userId,
     });
-    configStore.incrementAiReply();
+    (ctx.store || configStore).incrementAiReply();
     ctx.logEvent(
       'ai',
       'success',
@@ -182,7 +183,7 @@ export function registerAiCommands(): void {
           return;
         }
         if (sub2 === 'on' || sub2 === 'off') {
-          configStore.updateConfig({ aiChatbotGlobal: sub2 === 'on' });
+          (ctx.store || configStore).updateConfig({ aiChatbotGlobal: sub2 === 'on' });
           ctx.onConfigChanged();
           await ctx.reply(
             `Global AI Chatbot mode is now *${sub2.toUpperCase()}* for direct chats.`
@@ -200,7 +201,7 @@ export function registerAiCommands(): void {
           await ctx.reply('AI engine is disabled globally by the owner.');
           return;
         }
-        configStore.setChatbotForChat(ctx.chatJid, true);
+        (ctx.store || configStore).setChatbotForChat(ctx.chatJid, true);
         ctx.onConfigChanged();
         await ctx.reply(
           `AI Chatbot enabled for this chat using \`${ctx.config.aiModel}\`. Use \`${ctx.prefix}stopai\` to stop.`
@@ -209,13 +210,13 @@ export function registerAiCommands(): void {
       }
 
       if (sub === 'off') {
-        configStore.setChatbotForChat(ctx.chatJid, false);
+        (ctx.store || configStore).setChatbotForChat(ctx.chatJid, false);
         ctx.onConfigChanged();
         await ctx.reply('AI Chatbot disabled for this chat.');
         return;
       }
 
-      const active = configStore.isChatbotEnabledForChat(ctx.chatJid, ctx.isGroup);
+      const active = (ctx.store || configStore).isChatbotEnabledForChat(ctx.chatJid, ctx.isGroup);
       await ctx.reply(
         [
           `*AI Chatbot Status*`,
@@ -241,7 +242,7 @@ export function registerAiCommands(): void {
           await ctx.reply('Only the bot owner can reset global AI state.');
           return;
         }
-        configStore.updateConfig({ aiChatbotGlobal: false });
+        (ctx.store || configStore).updateConfig({ aiChatbotGlobal: false });
         const cleared = geminiService.clearAllContexts();
         ctx.onConfigChanged();
         await ctx.reply(
@@ -250,8 +251,8 @@ export function registerAiCommands(): void {
         return;
       }
 
-      configStore.setChatbotForChat(ctx.chatJid, false);
-      const hadContext = geminiService.clearContext(ctx.chatJid);
+      (ctx.store || configStore).setChatbotForChat(ctx.chatJid, false);
+      const hadContext = geminiService.clearContext(ctx.userId ? `${ctx.userId}:${ctx.chatJid}` : ctx.chatJid);
       ctx.onConfigChanged();
       await ctx.reply(
         hadContext
@@ -295,7 +296,7 @@ export function registerAiCommands(): void {
         const ans = await geminiService.generateReply(
           ctx.chatJid,
           `Translate accurately into ${mappedCode ? firstWord : 'English'}. Output only the natural translation.\n\nText:\n${textToTranslate}`,
-          { useContext: false }
+          { useContext: false, userId: ctx.userId }
         );
         await ctx.reply(ans);
         return;

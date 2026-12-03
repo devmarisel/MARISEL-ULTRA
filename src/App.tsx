@@ -3,16 +3,33 @@ import {
   Activity,
   Bot,
   Eye,
+  Film,
   LayoutDashboard,
   Lock,
   Megaphone,
   Menu,
+  Mic,
+  MicOff,
+  Music,
   Power,
+  Search,
   Settings,
-  ShieldCheck,
   Smartphone,
   Terminal,
+  Users,
+  Wrench,
   X,
+  Sparkles,
+  Calendar,
+  Webhook,
+  Zap,
+  Cpu,
+  Cloud,
+  BookOpen,
+  Briefcase,
+  Sun,
+  Moon,
+  Languages,
 } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import { AuthGate } from './components/AuthGate';
@@ -22,7 +39,27 @@ import { CommandsTab } from './components/CommandsTab';
 import { OverviewTab } from './components/OverviewTab';
 import { PairingTab } from './components/PairingTab';
 import { SettingsTab } from './components/SettingsTab';
+import { AiDevCopilotTab } from './components/AiDevCopilotTab';
 import { VaultTab } from './components/VaultTab';
+import { AdminUsersTab } from './components/AdminUsersTab';
+import { MusicStudioTab } from './components/MusicStudioTab';
+import { MovieStudioTab } from './components/MovieStudioTab';
+import { ToolsStudioTab } from './components/ToolsStudioTab';
+import { AiSandboxTab } from './components/AiSandboxTab';
+import { SchedulerTab } from './components/SchedulerTab';
+import { IntegrationsTab } from './components/IntegrationsTab';
+import { UltraHubTab } from './components/UltraHubTab';
+import { AppForgeCloudTab } from './components/AppForgeCloudTab';
+import { CommunityAcademyTab } from './components/CommunityAcademyTab';
+import { BusinessGameApiTab } from './components/BusinessGameApiTab';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import {
+  MariselLogo,
+  OfflineIndicator,
+  PWAInstallButton,
+  TRANSLATIONS,
+  type AppLang,
+} from './hooks/usePWAInstall';
 import { getStatusLabel } from './lib/format';
 import type {
   ActivityLogEntry,
@@ -30,25 +67,12 @@ import type {
   BotConfig,
   BotRuntimeState,
   CommandItem,
+  CommandMediaAttachment,
   DashboardTab,
   ViewOnceVaultItem,
 } from './types';
 
 const EMBLEM_SRC = '/src/assets/images/marisel_brand_emblem_1795799722725.jpg';
-
-const NAV_ITEMS: Array<{
-  id: DashboardTab;
-  label: string;
-  icon: typeof LayoutDashboard;
-}> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'pairing', label: 'Pairing & Session', icon: Smartphone },
-  { id: 'vault', label: 'View-Once Vault', icon: Eye },
-  { id: 'commands', label: 'Commands', icon: Terminal },
-  { id: 'ai', label: 'AI Engine', icon: Bot },
-  { id: 'broadcast', label: 'Broadcast & Logs', icon: Megaphone },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
 
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
@@ -63,11 +87,62 @@ export default function App() {
   const [commands, setCommands] = useState<CommandItem[]>([]);
   const [vaultItems, setVaultItems] = useState<ViewOnceVaultItem[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+  const [adminUsersSignal, setAdminUsersSignal] = useState(0);
+  const [systemAlert, setSystemAlert] = useState<{
+    message: string;
+    level: 'info' | 'warning' | 'critical';
+    sender?: string;
+  } | null>(null);
   const [bannerNotice, setBannerNotice] = useState<{
     type: 'error' | 'success';
     text: string;
   } | null>(null);
   const [emblemFailed, setEmblemFailed] = useState(false);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() =>
+    (typeof localStorage !== 'undefined' && localStorage.getItem('mx_theme') === 'light') ? 'light' : 'dark'
+  );
+  const [lang, setLang] = useState<AppLang>(() => {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('mx_lang') : null;
+    return saved === 'fr' || saved === 'es' ? saved : 'en';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (themeMode === 'light') {
+      root.classList.remove('dark');
+      root.classList.add('light');
+    } else {
+      root.classList.remove('light');
+      root.classList.add('dark');
+    }
+    try {
+      localStorage.setItem('mx_theme', themeMode);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [themeMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mx_lang', lang);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchModalOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const fetchAuthStatus = useCallback(async () => {
     try {
@@ -83,9 +158,15 @@ export default function App() {
           credentials: 'same-origin',
         });
         if (sockRes.ok) {
-          const sockData = (await sockRes.json()) as { token?: string };
+          const sockData = (await sockRes.json()) as {
+            token?: string;
+            user?: AuthStatus['user'];
+          };
           if (sockData.token) {
             setToken(sockData.token);
+          }
+          if (sockData.user) {
+            setAuthStatus({ authenticated: true, user: sockData.user });
           }
         }
       }
@@ -126,6 +207,10 @@ export default function App() {
     [token, fetchAuthStatus]
   );
 
+  const isAdmin =
+    authStatus?.user?.role === 'admin' ||
+    authStatus?.user?.email?.toLowerCase() === 'affulnana112@gmail.com';
+
   // Initial state load & live Socket.IO subscription once authenticated
   useEffect(() => {
     if (!token) return;
@@ -133,20 +218,39 @@ export default function App() {
     let active = true;
     let socket: Socket | null = null;
 
+    const refreshAdminPendingCount = async () => {
+      if (!isAdmin) return;
+      try {
+        const res = await apiFetch<{ users: Array<{ status: string }> }>(
+          '/api/admin/users'
+        );
+        if (!active) return;
+        const count = (res.users || []).filter((u) => u.status === 'pending').length;
+        setPendingApprovalsCount(count);
+      } catch {
+        // Ignore if non-admin or transient error
+      }
+    };
+
     const loadInitial = async () => {
       try {
-        const [stateRes, cmdsRes, vaultRes] = await Promise.all([
+        const [stateRes, cmdsRes, vaultRes, alertRes] = await Promise.all([
           apiFetch<{ state: BotRuntimeState; logs: ActivityLogEntry[] }>(
             '/api/bot/state'
           ),
           apiFetch<{ commands: CommandItem[] }>('/api/commands'),
           apiFetch<{ items: ViewOnceVaultItem[] }>('/api/vault'),
+          fetch('/api/system/alert').then((r) => (r.ok ? r.json() : { alert: null })).catch(() => ({ alert: null })),
         ]);
         if (!active) return;
         setBotState(stateRes.state);
         setLogs(stateRes.logs);
         setCommands(cmdsRes.commands);
         setVaultItems(vaultRes.items);
+        if (alertRes?.alert?.message) {
+          setSystemAlert(alertRes.alert);
+        }
+        await refreshAdminPendingCount();
       } catch (err) {
         if (!active) return;
         setBannerNotice({
@@ -195,6 +299,20 @@ export default function App() {
       setVaultItems(items);
     });
 
+    socket.on('admin:users-changed', () => {
+      if (!active || !isAdmin) return;
+      setAdminUsersSignal((n) => n + 1);
+      void refreshAdminPendingCount();
+    });
+
+    socket.on(
+      'system:alert',
+      (alert: { message: string; level: 'info' | 'warning' | 'critical'; sender?: string } | null) => {
+        if (!active) return;
+        setSystemAlert(alert && alert.message ? alert : null);
+      }
+    );
+
     socket.on('connect_error', (err) => {
       if (!active) return;
       if (err.message === 'Unauthorized') {
@@ -209,7 +327,7 @@ export default function App() {
         socket.disconnect();
       }
     };
-  }, [token, apiFetch, fetchAuthStatus]);
+  }, [token, isAdmin, apiFetch, fetchAuthStatus]);
 
   const handleSignOut = async () => {
     try {
@@ -222,7 +340,13 @@ export default function App() {
       // Ignore logout network error
     }
     setToken(null);
-    setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    setBotState(null);
+    setLogs([]);
+    setVaultItems([]);
+    setCommands([]);
+    setPendingApprovalsCount(0);
+    setActiveTab('overview');
+    setAuthStatus({ authenticated: false, user: null });
   };
 
   const handleConnect = async () => {
@@ -308,6 +432,7 @@ export default function App() {
       commandName: string;
       outputs: string[];
       durationMs: number;
+      media?: CommandMediaAttachment;
       state: BotRuntimeState;
     }>('/api/commands/run', {
       method: 'POST',
@@ -318,6 +443,7 @@ export default function App() {
       commandName: res.commandName,
       outputs: res.outputs,
       durationMs: res.durationMs,
+      media: res.media,
     };
   };
 
@@ -393,6 +519,99 @@ export default function App() {
     });
   };
 
+  const handleVoiceControl = () => {
+    const SpeechRec =
+      (window as unknown as { SpeechRecognition?: any; webkitSpeechRecognition?: any })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: any }).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setBannerNotice({
+        type: 'error',
+        text: 'Voice recognition is not supported in this browser.',
+      });
+      return;
+    }
+    if (voiceListening) return;
+    try {
+      const rec = new SpeechRec();
+      rec.lang = 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      setVoiceListening(true);
+
+      rec.onresult = (event: any) => {
+        const spoken = String(event?.results?.[0]?.[0]?.transcript || '').toLowerCase().trim();
+        setVoiceListening(false);
+        if (!spoken) return;
+
+        if (
+          spoken.includes('ultra') ||
+          spoken.includes('temp') ||
+          spoken.includes('gmail') ||
+          spoken.includes('beat') ||
+          spoken.includes('react')
+        ) {
+          setActiveTab('ultra-hub');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Ultra Hub ("${spoken}")` });
+        } else if (spoken.includes('music')) {
+          setActiveTab('music-studio');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Music Studio ("${spoken}")` });
+        } else if (spoken.includes('movie') || spoken.includes('cinema')) {
+          setActiveTab('movie-studio');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Movie Cinema ("${spoken}")` });
+        } else if (spoken.includes('vault') || spoken.includes('view once')) {
+          setActiveTab('vault');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened View-Once Vault ("${spoken}")` });
+        } else if (spoken.includes('sandbox') || spoken.includes('ai')) {
+          setActiveTab('ai-sandbox');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened AI Sandbox ("${spoken}")` });
+        } else if (spoken.includes('tool')) {
+          setActiveTab('tools-studio');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Power Tools ("${spoken}")` });
+        } else if (spoken.includes('overview') || spoken.includes('home')) {
+          setActiveTab('overview');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Overview ("${spoken}")` });
+        } else if (spoken.includes('pair') || spoken.includes('device')) {
+          setActiveTab('pairing');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Device Pairing ("${spoken}")` });
+        } else if (spoken.includes('command')) {
+          setActiveTab('commands');
+          setBannerNotice({ type: 'success', text: `Voice command: Opened Commands ("${spoken}")` });
+        } else if (spoken.startsWith('run ')) {
+          const cmd = spoken.slice(4).trim();
+          void handleRunCommand(cmd)
+            .then((r) =>
+              setBannerNotice({
+                type: 'success',
+                text: `Voice executed "${cmd}": ${r.outputs[0] || 'Done'}`,
+              })
+            )
+            .catch((err) =>
+              setBannerNotice({
+                type: 'error',
+                text: err instanceof Error ? err.message : 'Voice command execution failed.',
+              })
+            );
+        } else {
+          setSearchModalOpen(true);
+          setBannerNotice({ type: 'success', text: `Voice captured: "${spoken}"` });
+        }
+      };
+
+      rec.onerror = () => {
+        setVoiceListening(false);
+        setBannerNotice({
+          type: 'error',
+          text: 'Microphone unavailable or permission denied for voice navigation.',
+        });
+      };
+      rec.onend = () => setVoiceListening(false);
+      rec.start();
+    } catch {
+      setVoiceListening(false);
+    }
+  };
+
   if (authError) {
     return (
       <div className="min-h-screen bg-[#090D14] text-slate-100 flex items-center justify-center p-6">
@@ -429,15 +648,55 @@ export default function App() {
     return (
       <AuthGate
         authStatus={authStatus}
-        onAuthenticated={(newToken) => {
+        onAuthenticated={(newToken, signedInUser) => {
           setToken(newToken);
-          setAuthStatus((prev) =>
-            prev ? { ...prev, setupRequired: false, authenticated: true } : prev
-          );
+          setAuthStatus({
+            authenticated: true,
+            user: signedInUser
+              ? {
+                  userId: signedInUser.userId || signedInUser.id || '',
+                  email: signedInUser.email,
+                  role: signedInUser.role,
+                }
+              : authStatus.user,
+          });
+          if (!signedInUser) {
+            void fetchAuthStatus();
+          }
         }}
       />
     );
   }
+
+  const t = TRANSLATIONS[lang];
+
+  const NAV_ITEMS: Array<{
+    id: DashboardTab;
+    label: string;
+    icon: typeof LayoutDashboard;
+  }> = [
+    { id: 'overview', label: t.overview, icon: LayoutDashboard },
+    { id: 'appforge-cloud', label: t.appforgeCloud, icon: Cloud },
+    { id: 'community-academy', label: t.communityAcademy, icon: BookOpen },
+    { id: 'business-games-api', label: t.businessGamesApi, icon: Briefcase },
+    { id: 'ultra-hub', label: t.ultraHub, icon: Zap },
+    { id: 'tools-studio', label: t.toolsStudio, icon: Wrench },
+    { id: 'ai-sandbox', label: t.aiSandbox, icon: Sparkles },
+    { id: 'scheduler', label: t.scheduler, icon: Calendar },
+    { id: 'integrations', label: t.integrations, icon: Webhook },
+    { id: 'pairing', label: t.pairing, icon: Smartphone },
+    { id: 'music-studio', label: t.musicStudio, icon: Music },
+    { id: 'movie-studio', label: t.movieStudio, icon: Film },
+    { id: 'vault', label: t.vault, icon: Eye },
+    { id: 'commands', label: t.commands, icon: Terminal },
+    { id: 'ai', label: t.aiEngine, icon: Bot },
+    { id: 'ai-dev-copilot', label: t.aiCopilot, icon: Cpu },
+    { id: 'broadcast', label: t.broadcastLogs, icon: Megaphone },
+    { id: 'settings', label: t.settings, icon: Settings },
+    ...(isAdmin
+      ? [{ id: 'admin' as DashboardTab, label: t.adminPanel, icon: Users }]
+      : []),
+  ];
 
   const activeNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
   const isConnected = botState?.status === 'connected';
@@ -451,9 +710,9 @@ export default function App() {
         : 'text-slate-400';
 
   return (
-    <div className="min-h-screen bg-[#090D14] text-[#F1F5F9] flex">
+    <div className="min-h-screen text-[#F1F5F9] flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#0B1019] border-r border-white/[0.07]">
+      <aside className="hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 bg-[#070B12]/95 backdrop-blur-xl border-r border-white/[0.07]">
         <div className="h-16 px-5 flex items-center gap-3 border-b border-white/[0.06]">
           <div className="w-8 h-8 rounded-lg overflow-hidden bg-[#151D2C] border border-white/[0.08] shrink-0 flex items-center justify-center">
             {!emblemFailed ? (
@@ -465,12 +724,17 @@ export default function App() {
                 className="w-full h-full object-cover"
               />
             ) : (
-              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <MariselLogo className="w-8 h-8" />
             )}
           </div>
-          <span className="font-display font-semibold text-base tracking-tight text-white whitespace-nowrap truncate">
-            MARISEL-X ULTRA
-          </span>
+          <div className="min-w-0">
+            <span className="font-display font-semibold text-sm tracking-tight text-white block truncate">
+              MARISEL-X ULTRA
+            </span>
+            <span className="text-[10px] font-mono text-emerald-400/90 block truncate">
+              MARISEL DEV ECOSYSTEM
+            </span>
+          </div>
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
@@ -479,9 +743,9 @@ export default function App() {
             const selected = activeTab === item.id;
             const dynamicLabel =
               item.id === 'commands' && botState
-                ? `Commands (${botState.totalCommandsCount})`
+                ? `${item.label} (${botState.totalCommandsCount})`
                 : item.id === 'vault' && vaultItems.length > 0
-                  ? `View-Once Vault (${vaultItems.length})`
+                  ? `${item.label} (${vaultItems.length})`
                   : item.label;
             return (
               <button
@@ -551,9 +815,9 @@ export default function App() {
                 const selected = activeTab === item.id;
                 const dynamicLabel =
                   item.id === 'commands' && botState
-                    ? `Commands (${botState.totalCommandsCount})`
+                    ? `${item.label} (${botState.totalCommandsCount})`
                     : item.id === 'vault' && vaultItems.length > 0
-                      ? `View-Once Vault (${vaultItems.length})`
+                      ? `${item.label} (${vaultItems.length})`
                       : item.label;
                 return (
                   <button
@@ -598,7 +862,7 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 md:pl-64 flex flex-col min-w-0">
-        <header className="h-16 px-4 sm:px-6 lg:px-8 border-b border-white/[0.07] bg-[#090D14]/95 sticky top-0 z-30 flex items-center justify-between gap-4">
+        <header className="h-16 px-4 sm:px-6 lg:px-8 border-b border-white/[0.08] bg-[#060A11]/85 backdrop-blur-xl sticky top-0 z-30 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -617,10 +881,66 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <span className={`hidden sm:inline text-xs font-medium ${statusColor}`}>
-              {botState ? getStatusLabel(botState.status) : 'Loading'}
-            </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => setLang((prev) => (prev === 'en' ? 'fr' : prev === 'fr' ? 'es' : 'en'))}
+              className="h-9 px-2.5 rounded-lg bg-[#111927] hover:bg-[#172235] border border-white/[0.08] text-xs font-mono text-slate-200 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Switch interface language (EN / FR / ES)"
+            >
+              <Languages className="w-3.5 h-3.5 text-sky-400" />
+              <span className="uppercase">{lang}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setThemeMode((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              className="h-9 w-9 rounded-lg bg-[#111927] hover:bg-[#172235] border border-white/[0.08] text-slate-300 hover:text-white flex items-center justify-center transition cursor-pointer shrink-0"
+              title={themeMode === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label="Toggle color theme"
+            >
+              {themeMode === 'dark' ? <Sun className="w-4 h-4 text-amber-300" /> : <Moon className="w-4 h-4 text-slate-700" />}
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('admin')}
+                className={`h-9 px-3 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeTab === 'admin'
+                    ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[#111927] hover:bg-[#172235] border-white/[0.08] text-slate-200'
+                }`}
+                title="Open Admin Panel"
+              >
+                <Users className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="hidden lg:inline">{t.adminPanel}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleVoiceControl}
+              className={`h-9 w-9 rounded-lg border flex items-center justify-center transition cursor-pointer shrink-0 ${
+                voiceListening
+                  ? 'bg-emerald-600/25 border-emerald-400 text-emerald-300'
+                  : 'bg-[#111927] hover:bg-[#172235] border-white/[0.08] text-slate-300 hover:text-white'
+              }`}
+              title="Voice Navigation (e.g. 'Open music studio', 'Run ping')"
+              aria-label="Voice navigation command"
+            >
+              {voiceListening ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4 opacity-80" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSearchModalOpen(true)}
+              className="h-9 px-3 rounded-lg bg-[#111927] hover:bg-[#172235] border border-white/[0.08] text-xs font-medium text-slate-200 flex items-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0"
+              title="Command Palette (Ctrl+K / Cmd+K)"
+            >
+              <Search className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden md:inline">{t.search}</span>
+              <kbd className="hidden xl:inline px-1.5 py-0.5 rounded bg-[#05080F] border border-white/[0.08] text-[10px] font-mono text-slate-400">
+                Ctrl K
+              </kbd>
+            </button>
             {isConnected ? (
               <button
                 type="button"
@@ -629,7 +949,7 @@ export default function App() {
                 className="h-9 px-3.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Power className="w-3.5 h-3.5" />
-                <span>Disconnect</span>
+                <span className="hidden sm:inline">Disconnect</span>
               </button>
             ) : (
               <button
@@ -638,13 +958,51 @@ export default function App() {
                 className="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Smartphone className="w-3.5 h-3.5" />
-                <span>Pair Device</span>
+                <span className="hidden sm:inline">Pair Device</span>
               </button>
             )}
           </div>
         </header>
 
+        <OfflineIndicator />
+
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1280px] w-full mx-auto space-y-6">
+          {activeTab === 'overview' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 border-b border-white/[0.06] pb-3">
+              <span className="font-medium text-emerald-400">{t.slogan}</span>
+              <span className="font-mono text-[11px] text-slate-500">
+                Signed in as {authStatus.user?.email}
+              </span>
+            </div>
+          )}
+          {systemAlert && (
+            <div
+              role="alert"
+              className={`p-3.5 rounded-lg border text-xs flex items-center justify-between gap-4 ${
+                systemAlert.level === 'critical'
+                  ? 'bg-red-500/15 border-red-500/35 text-red-200'
+                  : systemAlert.level === 'warning'
+                    ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+              }`}
+            >
+              <div>
+                <strong className="uppercase tracking-wider mr-2 font-mono">
+                  {systemAlert.level} Alert
+                </strong>
+                <span>{systemAlert.message}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss system alert"
+                onClick={() => setSystemAlert(null)}
+                className="text-slate-400 hover:text-white shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {bannerNotice && (
             <div
               role="status"
@@ -677,10 +1035,13 @@ export default function App() {
                   state={botState}
                   logs={logs}
                   actionBusy={actionBusy}
+                  isAdmin={isAdmin}
+                  pendingApprovalsCount={pendingApprovalsCount}
                   onConnect={handleConnect}
                   onDisconnect={handleDisconnect}
                   onUpdateConfig={handleUpdateConfig}
                   onNavigate={setActiveTab}
+                  onRunCommand={handleRunCommand}
                 />
               )}
 
@@ -688,9 +1049,11 @@ export default function App() {
                 <PairingTab
                   state={botState}
                   actionBusy={actionBusy}
+                  userEmail={authStatus.user?.email}
                   onRequestPairingCode={handleRequestPairingCode}
                   onConnect={handleConnect}
                   onDisconnect={handleDisconnect}
+                  apiFetch={apiFetch}
                 />
               )}
 
@@ -722,6 +1085,10 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'ai-dev-copilot' && (
+                <AiDevCopilotTab apiFetch={apiFetch} />
+              )}
+
               {activeTab === 'broadcast' && (
                 <BroadcastLogsTab
                   state={botState}
@@ -740,10 +1107,71 @@ export default function App() {
                   onSignOut={() => void handleSignOut()}
                 />
               )}
+
+              {activeTab === 'admin' && isAdmin && (
+                <AdminUsersTab
+                  apiFetch={apiFetch}
+                  refreshSignal={adminUsersSignal}
+                  onPendingCountChange={setPendingApprovalsCount}
+                />
+              )}
+
+              {activeTab === 'tools-studio' && (
+                <ToolsStudioTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'ai-sandbox' && (
+                <AiSandboxTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'scheduler' && (
+                <SchedulerTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'integrations' && (
+                <IntegrationsTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'music-studio' && (
+                <MusicStudioTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'movie-studio' && (
+                <MovieStudioTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'ultra-hub' && (
+                <UltraHubTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'appforge-cloud' && (
+                <AppForgeCloudTab apiFetch={apiFetch} />
+              )}
+
+              {activeTab === 'community-academy' && (
+                <CommunityAcademyTab
+                  apiFetch={apiFetch}
+                  currentUserEmail={authStatus.user?.email}
+                  isAdmin={isAdmin}
+                />
+              )}
+
+              {activeTab === 'business-games-api' && (
+                <BusinessGameApiTab apiFetch={apiFetch} />
+              )}
             </>
           )}
         </main>
       </div>
+      <GlobalSearchModal
+        isOpen={searchModalOpen}
+        onClose={() => setSearchModalOpen(false)}
+        commands={commands}
+        logs={logs}
+        vaultItems={vaultItems}
+        onNavigate={setActiveTab}
+        isAdmin={isAdmin}
+      />
     </div>
   );
 }

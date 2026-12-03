@@ -1,12 +1,16 @@
 import type { AnyMessageContent, WASocket, WAMessage } from '@whiskeysockets/baileys';
+import type { ConfigStore } from '../config/store.ts';
 import type {
   BotConfig,
   BotRuntimeState,
   CommandCategory,
   CommandDefinition,
+  CommandMediaAttachment,
 } from '../types.ts';
 
 export interface CommandContext {
+  userId?: string;
+  store?: ConfigStore;
   sock: WASocket;
   msg: WAMessage;
   chatJid: string;
@@ -24,9 +28,11 @@ export interface CommandContext {
   reply: (text: string) => Promise<void>;
   sendToChat: (jid: string, content: AnyMessageContent, quoted?: WAMessage) => Promise<void>;
   sendOwnerDm: (content: AnyMessageContent) => Promise<boolean>;
+  attachMedia?: (media: CommandMediaAttachment) => void;
   getRuntimeState: () => BotRuntimeState;
   getKnownChats: () => string[];
   lookupCachedMessage?: (messageId: string) => WAMessage | undefined;
+  isWithheldViewOnce?: (messageId: string) => boolean;
   broadcastMessage: (
     text: string
   ) => Promise<{ total: number; sent: number; failed: number }>;
