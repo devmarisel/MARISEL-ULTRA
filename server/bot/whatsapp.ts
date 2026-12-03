@@ -761,7 +761,7 @@ export class WhatsAppBotManager {
         }
       });
 
-      sock.ev.on('messages.upsert', async (event) => {
+      sock.ev.on('messages.upsert', (event) => {
         if (event.type !== 'notify') {
           for (const msg of event.messages) {
             this.cacheSyncedMessage(msg);
@@ -769,7 +769,7 @@ export class WhatsAppBotManager {
           return;
         }
         for (const msg of event.messages) {
-          await this.handleIncomingMessage(sock, msg).catch((err) => {
+          void this.handleIncomingMessage(sock, msg).catch((err) => {
             const errMsg = err instanceof Error ? err.message : String(err);
             this.addLog('error', 'error', `Message handler error: ${errMsg}`);
           });
@@ -1549,113 +1549,115 @@ export class WhatsAppBotManager {
       }
     }
     if (viewOncePayload && config.autoViewOnce && (!msg.key.fromMe || isSelfChat)) {
-      try {
-        const buffer = await decryptViewOnceBuffer(
-          sock,
-          msg.key,
-          viewOncePayload
-        );
-        this.store.incrementViewOnceRecovered();
-        this.store.saveVaultItem({
-          messageId: msgId || undefined,
-          chatJid,
-          senderPhone,
-          senderName: msg.pushName || senderPhone,
-          mediaType: viewOncePayload.mediaType,
-          mimetype: viewOncePayload.mimetype,
-          ptt: viewOncePayload.ptt,
-          caption: viewOncePayload.caption,
-          buffer,
-        });
-        this.emitVault();
-        this.addLog(
-          'viewonce',
-          'success',
-          `Auto-captured View-Once ${viewOncePayload.mediaType} (${(buffer.length / 1024).toFixed(1)} KB) from +${senderPhone}`,
-          senderPhone
-        );
+      void (async () => {
+        try {
+          const buffer = await decryptViewOnceBuffer(
+            sock,
+            msg.key,
+            viewOncePayload
+          );
+          this.store.incrementViewOnceRecovered();
+          this.store.saveVaultItem({
+            messageId: msgId || undefined,
+            chatJid,
+            senderPhone,
+            senderName: msg.pushName || senderPhone,
+            mediaType: viewOncePayload.mediaType,
+            mimetype: viewOncePayload.mimetype,
+            ptt: viewOncePayload.ptt,
+            caption: viewOncePayload.caption,
+            buffer,
+          });
+          this.emitVault();
+          this.addLog(
+            'viewonce',
+            'success',
+            `Auto-captured View-Once ${viewOncePayload.mediaType} (${(buffer.length / 1024).toFixed(1)} KB) from +${senderPhone}`,
+            senderPhone
+          );
 
-        const buildMediaPayload = (captionText: string): AnyMessageContent =>
-          viewOncePayload.mediaType === 'image'
-            ? {
-                image: buffer,
-                mimetype: viewOncePayload.mimetype || 'image/jpeg',
-                caption: captionText,
-              }
-            : viewOncePayload.mediaType === 'video'
+          const buildMediaPayload = (captionText: string): AnyMessageContent =>
+            viewOncePayload.mediaType === 'image'
               ? {
-                  video: buffer,
-                  mimetype: viewOncePayload.mimetype || 'video/mp4',
+                  image: buffer,
+                  mimetype: viewOncePayload.mimetype || 'image/jpeg',
                   caption: captionText,
                 }
-              : viewOncePayload.mediaType === 'document'
+              : viewOncePayload.mediaType === 'video'
                 ? {
-                    document: buffer,
-                    mimetype: viewOncePayload.mimetype,
-                    fileName: viewOncePayload.fileName || 'viewonce-file',
+                    video: buffer,
+                    mimetype: viewOncePayload.mimetype || 'video/mp4',
                     caption: captionText,
                   }
-                : {
-                    audio: buffer,
-                    mimetype: viewOncePayload.mimetype || 'audio/mp4',
-                    ptt: viewOncePayload.ptt,
-                  };
+                : viewOncePayload.mediaType === 'document'
+                  ? {
+                      document: buffer,
+                      mimetype: viewOncePayload.mimetype,
+                      fileName: viewOncePayload.fileName || 'viewonce-file',
+                      caption: captionText,
+                    }
+                  : {
+                      audio: buffer,
+                      mimetype: viewOncePayload.mimetype || 'audio/mp4',
+                      ptt: viewOncePayload.ptt,
+                    };
 
-        if (config.autoViewOnceRevealInChat) {
-          const revealCaption = [
-            `*AntiViewOnce Recovered — ${config.botName}*`,
-            `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
-            `• Sender: +${senderPhone} (${msg.pushName || 'Unknown'})`,
-            ...(viewOncePayload.caption ? [`• Caption: ${viewOncePayload.caption}`] : []),
-          ].join('\n');
+          if (config.autoViewOnceRevealInChat) {
+            const revealCaption = [
+              `*AntiViewOnce Recovered — ${config.botName}*`,
+              `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
+              `• Sender: +${senderPhone} (${msg.pushName || 'Unknown'})`,
+              ...(viewOncePayload.caption ? [`• Caption: ${viewOncePayload.caption}`] : []),
+            ].join('\n');
 
-          const revealMsg = buildMediaPayload(revealCaption);
-          const detectedQuoteStub: WAMessage = {
-            key: { ...msg.key },
-            message: { conversation: '```[VIEWONCE DETECTED] downloading!```' },
-          };
+            const revealMsg = buildMediaPayload(revealCaption);
+            const detectedQuoteStub: WAMessage = {
+              key: { ...msg.key },
+              message: { conversation: '```[VIEWONCE DETECTED] downloading!```' },
+            };
 
-          try {
-            await this.sendSafeMessage(sock, chatJid, revealMsg, detectedQuoteStub);
-          } catch {
-            await this.sendSafeMessage(sock, chatJid, revealMsg, msg).catch(async () => {
-              await this.sendSafeMessage(sock, chatJid, revealMsg);
-            });
+            try {
+              await this.sendSafeMessage(sock, chatJid, revealMsg, detectedQuoteStub);
+            } catch {
+              await this.sendSafeMessage(sock, chatJid, revealMsg, msg).catch(async () => {
+                await this.sendSafeMessage(sock, chatJid, revealMsg);
+              });
+            }
           }
+
+          const ownerTargetDigits = config.ownerNumber || botOwnPhone;
+          const chatDigits = extractDigitsFromJid(chatJid);
+          const alreadyRevealedInOwnerChat = Boolean(
+            config.autoViewOnceRevealInChat &&
+              !isGroup &&
+              ownerTargetDigits &&
+              chatDigits === ownerTargetDigits
+          );
+
+          if (config.autoViewOnceForward && !alreadyRevealedInOwnerChat) {
+            const forwardCaption = [
+              `*Auto View-Once Captured — ${config.botName}*`,
+              `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
+              `• Sender: +${senderPhone} (${msg.pushName || 'Unknown'})`,
+              `• Chat: ${isGroup ? 'Group' : 'Direct Message'}`,
+              ...(viewOncePayload.caption
+                ? [`• Caption: ${viewOncePayload.caption}`]
+                : []),
+            ].join('\n');
+
+            await this.sendOwnerDm(buildMediaPayload(forwardCaption));
+          }
+          this.emitState();
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          this.addLog(
+            'error',
+            'warn',
+            `Auto View-Once capture skipped: ${errMsg}`,
+            senderPhone
+          );
         }
-
-        const ownerTargetDigits = config.ownerNumber || botOwnPhone;
-        const chatDigits = extractDigitsFromJid(chatJid);
-        const alreadyRevealedInOwnerChat = Boolean(
-          config.autoViewOnceRevealInChat &&
-            !isGroup &&
-            ownerTargetDigits &&
-            chatDigits === ownerTargetDigits
-        );
-
-        if (config.autoViewOnceForward && !alreadyRevealedInOwnerChat) {
-          const forwardCaption = [
-            `*Auto View-Once Captured — ${config.botName}*`,
-            `• Type: ${viewOncePayload.mediaType.toUpperCase()}`,
-            `• Sender: +${senderPhone} (${msg.pushName || 'Unknown'})`,
-            `• Chat: ${isGroup ? 'Group' : 'Direct Message'}`,
-            ...(viewOncePayload.caption
-              ? [`• Caption: ${viewOncePayload.caption}`]
-              : []),
-          ].join('\n');
-
-          await this.sendOwnerDm(buildMediaPayload(forwardCaption));
-        }
-        this.emitState();
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        this.addLog(
-          'error',
-          'warn',
-          `Auto View-Once capture skipped: ${errMsg}`,
-          senderPhone
-        );
-      }
+      })();
     }
 
     const text = extractMessageText(msg).trim();
