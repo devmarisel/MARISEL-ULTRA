@@ -7,6 +7,8 @@ import {
   formatDuration,
   getMenuImageBuffer,
   resolveCategoryArg,
+  resolveStyleArg,
+  MENU_STYLE_LABELS,
 } from '../menuFormatter.ts';
 
 export function registerGeneralCommands(): void {
@@ -14,8 +16,8 @@ export function registerGeneralCommands(): void {
     name: 'menu',
     aliases: ['commands', 'cmd', 'allcmds', 'fullmenu'],
     category: 'General',
-    description: 'Display the full stylish Sukuna command menu with Read More',
-    usage: 'menu [category] [page]',
+    description: 'Display the full MARISEL-X ULTRA command menu with customizable styles',
+    usage: 'menu [category|style] [page]',
     ownerOnly: false,
     cooldownSec: 3,
     execute: async (ctx) => {
@@ -24,7 +26,8 @@ export function registerGeneralCommands(): void {
         ? Date.now() - new Date(state.connectedAt).getTime()
         : process.uptime() * 1000;
 
-      const cat = resolveCategoryArg(ctx.args[0]);
+      const styleOverride = resolveStyleArg(ctx.args[0]) || resolveStyleArg(ctx.args[1]);
+      const cat = !resolveStyleArg(ctx.args[0]) ? resolveCategoryArg(ctx.args[0]) : null;
       const page = Number(ctx.args[1]) || Number(ctx.args[0]) || 1;
       const isDashboard = ctx.chatJid === 'dashboard@local';
 
@@ -34,7 +37,7 @@ export function registerGeneralCommands(): void {
           .catch(() => {});
       }
 
-      const latencyMs = Math.max(50, Date.now() - ctx.receivedAtMs);
+      const latencyMs = Math.max(45, Date.now() - ctx.receivedAtMs);
       const text = buildMenuText({
         config: ctx.config,
         commands: commandRegistry.listDefinitions(),
@@ -44,6 +47,7 @@ export function registerGeneralCommands(): void {
         categoryFilter: cat,
         page,
         includeReadMore: !isDashboard,
+        styleOverride,
       });
 
       if (!isDashboard && ctx.config.menuImageEnabled) {
@@ -55,7 +59,7 @@ export function registerGeneralCommands(): void {
               text,
               contextInfo: {
                 externalAdReply: {
-                  title: ctx.config.botName,
+                  title: `${ctx.config.botName} ULTRA`,
                   body: ctx.config.developer,
                   thumbnail: imgBuffer,
                   mediaType: 1,
@@ -161,6 +165,145 @@ export function registerGeneralCommands(): void {
       );
       await ctx.reply(
         `*Search Results for "${q}" (${matches.length} shown)*\n\n${lines.join('\n')}`
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'menustyle',
+    aliases: ['stylemenu', 'setstyle', 'menutheme'],
+    category: 'General',
+    description: 'Switch WhatsApp menu style (ultra, matrix, minimal, aesthetic)',
+    usage: 'menustyle [ultra|matrix|minimal|aesthetic|1|2|3|4]',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const current = ctx.config.menuStyle || 'ultra';
+      const arg = ctx.args[0];
+      const target = resolveStyleArg(arg);
+
+      if (!target) {
+        await ctx.reply(
+          [
+            `*MARISEL-X ULTRA — Menu Style Hub*`,
+            `Active Style: *${MENU_STYLE_LABELS[current]?.title || current}*`,
+            ``,
+            `Available Interface Styles:`,
+            `1. \`${ctx.prefix}menustyle ultra\` — ${MENU_STYLE_LABELS.ultra.desc}`,
+            `2. \`${ctx.prefix}menustyle matrix\` — ${MENU_STYLE_LABELS.matrix.desc}`,
+            `3. \`${ctx.prefix}menustyle minimal\` — ${MENU_STYLE_LABELS.minimal.desc}`,
+            `4. \`${ctx.prefix}menustyle aesthetic\` — ${MENU_STYLE_LABELS.aesthetic.desc}`,
+            ``,
+            `_Or preview instantly: \`${ctx.prefix}menu matrix\` without changing default._`,
+          ].join('\n')
+        );
+        return;
+      }
+
+      if (ctx.store) {
+        ctx.store.updateConfig({ menuStyle: target });
+      }
+
+      await ctx.reply(
+        `✅ Menu style updated to *${MENU_STYLE_LABELS[target].title}*!\nTry \`${ctx.prefix}menu\` to see your new interface.`
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'randomcmd',
+    aliases: ['rcmd', 'surprise'],
+    category: 'General',
+    description: 'Discover a random command from the 650+ tool registry',
+    usage: 'randomcmd',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const list = commandRegistry.listDefinitions();
+      const pick = list[Math.floor(Math.random() * list.length)];
+      await ctx.reply(
+        [
+          `🎲 *Random Command Discovery*`,
+          `• Name: \`${ctx.prefix}${pick.name}\``,
+          `• Usage: \`${ctx.prefix}${pick.usage}\``,
+          `• Category: ${pick.category}`,
+          `• Description: ${pick.description}`,
+          `• Access: ${pick.ownerOnly ? '👑 Owner Only' : '👥 Public'}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'topcmds',
+    aliases: ['popularcmds', 'hotcmds'],
+    category: 'General',
+    description: 'Display the most frequently used bot commands',
+    usage: 'topcmds',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const state = ctx.getRuntimeState();
+      const usage = state.stats.commandUsageByName || {};
+      const sorted = Object.entries(usage)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10);
+
+      if (sorted.length === 0) {
+        await ctx.reply(`No command usage recorded yet. Start executing commands!`);
+        return;
+      }
+
+      const lines = sorted.map(
+        ([name, count], i) => `${i + 1}. \`${ctx.prefix}${name}\` — *${count.toLocaleString()}* runs`
+      );
+
+      await ctx.reply(
+        [
+          `🔥 *Top Executed Commands (${ctx.config.botName})*`,
+          ``,
+          ...lines,
+          ``,
+          `Total system executions: ${state.stats.commandsUsed.toLocaleString()}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'cmdinfo',
+    aliases: ['commandinfo', 'inspectcmd'],
+    category: 'General',
+    description: 'Inspect complete metadata, aliases, and syntax for any command',
+    usage: 'cmdinfo <command>',
+    ownerOnly: false,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const target = (ctx.args[0] || '').toLowerCase().replace(/^[.!#/]/, '');
+      if (!target) {
+        await ctx.reply(`Usage: \`${ctx.prefix}cmdinfo play\``);
+        return;
+      }
+      const cmd = commandRegistry.get(target);
+      if (!cmd) {
+        await ctx.reply(`Command \`${target}\` was not found. Try \`${ctx.prefix}searchcmd ${target}\`.`);
+        return;
+      }
+
+      const state = ctx.getRuntimeState();
+      const runs = state.stats.commandUsageByName?.[cmd.name] || 0;
+
+      await ctx.reply(
+        [
+          `📋 *Command Inspector — ${ctx.prefix}${cmd.name}*`,
+          `• Category    : ${cmd.category}`,
+          `• Description : ${cmd.description}`,
+          `• Syntax      : \`${ctx.prefix}${cmd.usage}\``,
+          `• Aliases     : ${cmd.aliases?.length ? cmd.aliases.map((a) => `\`${ctx.prefix}${a}\``).join(', ') : 'None'}`,
+          `• Permissions : ${cmd.ownerOnly ? '👑 Owner Only' : '👥 Public / All Users'}`,
+          `• Cooldown    : ${cmd.cooldownSec}s`,
+          `• Total Runs  : ${runs.toLocaleString()} executions`,
+        ].join('\n')
       );
     },
   });

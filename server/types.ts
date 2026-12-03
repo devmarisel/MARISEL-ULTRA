@@ -28,6 +28,7 @@ export interface ActivityLogEntry {
 }
 
 export type SupportedAiModel = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+export type MenuStyle = 'ultra' | 'matrix' | 'minimal' | 'aesthetic';
 
 export interface BotConfig {
   botName: string;
@@ -40,6 +41,7 @@ export interface BotConfig {
   antiSpamCooldownSec: number;
   antiSpamMaxPerMinute: number;
   menuImageEnabled: boolean;
+  menuStyle?: MenuStyle;
   aiEnabled: boolean;
   aiModel: SupportedAiModel;
   aiPersonality: string;

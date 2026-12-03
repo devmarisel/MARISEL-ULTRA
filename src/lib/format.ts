@@ -14,6 +14,12 @@ export function formatUptime(isoStart: string | null, nowMs: number): string {
   return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
 }
 
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  const sec = (ms / 1000).toFixed(1);
+  return `${sec}s`;
+}
+
 export function formatLogTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '--:--:--';

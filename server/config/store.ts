@@ -300,6 +300,13 @@ export class ConfigStore {
       next.aiPersonality = p;
     }
 
+    if (typeof patch.menuStyle === 'string') {
+      const s = patch.menuStyle.trim().toLowerCase();
+      if (['ultra', 'matrix', 'minimal', 'aesthetic'].includes(s)) {
+        next.menuStyle = s as any;
+      }
+    }
+
     this.config = next;
     writeJsonFile(this.dataDir, this.vaultDir, this.configFile, this.config);
     return this.getConfig();

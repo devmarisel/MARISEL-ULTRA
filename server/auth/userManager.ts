@@ -197,6 +197,67 @@ export const userManager = {
     return safeUser;
   },
 
+  upsertOAuthUser(
+    email: string,
+    meta?: UserClientMetadata
+  ): Omit<UserAccount, 'passwordHash' | 'salt'> {
+    const users = this.loadUsers();
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      throw new Error('Valid email from Google sign-in is required.');
+    }
+
+    const existing = users.find((u) => u.email.toLowerCase() === normalizedEmail);
+    if (existing) {
+      if (existing.status === 'banned') {
+        throw new Error(
+          `Your account has been banned: ${existing.banReason || 'Administrative security sanction'}.`
+        );
+      }
+      if (existing.status !== 'approved') {
+        existing.status = 'approved';
+      }
+      existing.lastLoginIp = meta?.ip || existing.lastLoginIp || '127.0.0.1';
+      existing.lastActiveAt = new Date().toISOString();
+      existing.loginCount = (existing.loginCount || 0) + 1;
+      if (meta?.userAgent) existing.userAgent = meta.userAgent;
+      if (meta?.device) existing.device = meta.device;
+      if (meta?.browser) existing.browser = meta.browser;
+      if (meta?.os) existing.os = meta.os;
+      this.saveUsers(users);
+      const { passwordHash: _, salt: __, ...safeUser } = existing;
+      return safeUser;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const randomPass = crypto.randomBytes(24).toString('hex');
+    const isSuperAdmin = normalizedEmail === 'affulnana112@gmail.com';
+    const newUser: UserAccount = {
+      id: 'user_' + crypto.randomBytes(6).toString('hex'),
+      email: normalizedEmail,
+      passwordHash: hashPassword(randomPass, salt),
+      salt,
+      role: isSuperAdmin ? 'admin' : 'user',
+      status: 'approved',
+      createdAt: new Date().toISOString(),
+      signupIp: meta?.ip || '127.0.0.1',
+      lastLoginIp: meta?.ip || '127.0.0.1',
+      userAgent: meta?.userAgent,
+      device: meta?.device || 'Unknown',
+      browser: meta?.browser || 'Browser',
+      os: meta?.os || 'OS',
+      country: meta?.country || 'Global',
+      city: meta?.city || '',
+      lastActiveAt: new Date().toISOString(),
+      loginCount: 1,
+    };
+
+    users.push(newUser);
+    this.saveUsers(users);
+    const { passwordHash: _, salt: __, ...safeUser } = newUser;
+    return safeUser;
+  },
+
   approveUser(id: string): Omit<UserAccount, 'passwordHash' | 'salt'>[] {
     const users = this.loadUsers();
     const user = users.find((u) => u.id === id);

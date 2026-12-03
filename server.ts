@@ -39,6 +39,15 @@ import {
 } from './server/bot/whatsapp.ts';
 import { getConfigStore } from './server/config/store.ts';
 import { ecosystemStore } from './server/ecosystem/store.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { isCloudSqlConfigured } from './src/db/index.ts';
+import {
+  createUserBookmark,
+  deleteUserBookmark,
+  getOrCreateUser,
+  listUserBookmarks,
+} from './src/db/users.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 async function startServer() {
   const app = express();
@@ -205,6 +214,128 @@ async function startServer() {
   app.post('/api/auth/logout', (req, res) => {
     clearSessionCookie(req, res);
     res.json({ ok: true });
+  });
+
+  app.post('/api/auth/firebase', async (req, res) => {
+    const ip = ipFirewall.extractClientIp(req);
+    const ua = req.headers['user-agent'] as string | undefined;
+    const uaInfo = ipFirewall.parseUserAgentSummary(ua);
+    const geo = ipFirewall.resolveGeoLocation(req, ip);
+
+    try {
+      const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+      if (!idToken) {
+        res.status(400).json({ error: 'Missing Firebase ID token.' });
+        return;
+      }
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      const email = (decoded.email || '').trim().toLowerCase();
+      if (!email) {
+        res.status(400).json({ error: 'Google account did not return a verified email.' });
+        return;
+      }
+
+      const user = userManager.upsertOAuthUser(email, {
+        ip,
+        userAgent: ua,
+        device: uaInfo.device,
+        browser: uaInfo.browser,
+        os: uaInfo.os,
+        country: geo.country,
+        city: geo.city,
+      });
+
+      if (isCloudSqlConfigured()) {
+        try {
+          await getOrCreateUser(decoded.uid, email, user.role);
+        } catch (dbErr) {
+          console.error('Cloud SQL user sync skipped/failed:', dbErr);
+        }
+      }
+
+      const { token, expiresAt } = issueAuthToken(user.id, user.email, user.role);
+      setSessionCookie(req, res, token);
+
+      ipFirewall.logAuditEvent({
+        type: 'signin',
+        actorEmail: user.email,
+        ip,
+        deviceSummary: `${uaInfo.os} · ${uaInfo.browser}`,
+        country: geo.country,
+        details: `Firebase Google sign-in from IP ${ip} (${geo.country})`,
+      });
+
+      io.emit('admin:users-changed');
+      res.json({ ok: true, token, expiresAt, user });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Firebase authentication failed.';
+      res.status(401).json({ error: msg });
+    }
+  });
+
+  app.get('/api/sql/bookmarks', requireAuth as any, async (req: AuthRequest, res) => {
+    try {
+      if (!isCloudSqlConfigured()) {
+        res.json({ bookmarks: [] });
+        return;
+      }
+      const sqlUser = await getOrCreateUser(
+        req.user!.uid,
+        req.user!.email || 'user@marisel.local'
+      );
+      const bookmarks = await listUserBookmarks(sqlUser.id);
+      res.json({ bookmarks });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load bookmarks.' });
+    }
+  });
+
+  app.post('/api/sql/bookmarks', requireAuth as any, async (req: AuthRequest, res) => {
+    try {
+      if (!isCloudSqlConfigured()) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const targetTab =
+        typeof req.body?.targetTab === 'string' ? req.body.targetTab.trim() : 'overview';
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : '';
+      const pinned = Boolean(req.body?.pinned);
+      if (!title) {
+        res.status(400).json({ error: 'Bookmark title is required.' });
+        return;
+      }
+      const sqlUser = await getOrCreateUser(
+        req.user!.uid,
+        req.user!.email || 'user@marisel.local'
+      );
+      const bookmark = await createUserBookmark(sqlUser.id, title, targetTab, notes, pinned);
+      res.status(201).json({ bookmark });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to save bookmark.' });
+    }
+  });
+
+  app.delete('/api/sql/bookmarks/:id', requireAuth as any, async (req: AuthRequest, res) => {
+    try {
+      if (!isCloudSqlConfigured()) {
+        res.status(503).json({ error: 'Database service unavailable.' });
+        return;
+      }
+      const bookmarkId = Number(req.params.id);
+      if (!Number.isFinite(bookmarkId) || bookmarkId <= 0) {
+        res.status(400).json({ error: 'Invalid bookmark ID.' });
+        return;
+      }
+      const sqlUser = await getOrCreateUser(
+        req.user!.uid,
+        req.user!.email || 'user@marisel.local'
+      );
+      await deleteUserBookmark(sqlUser.id, bookmarkId);
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete bookmark.' });
+    }
   });
 
   // Admin User & Security Management Endpoints
@@ -2345,9 +2476,10 @@ async function startServer() {
 
   // Frontend middleware / static production serving
   if (process.env.NODE_ENV !== 'production') {
+    process.env.DISABLE_HMR = 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null },
       appType: 'spa',
     });
     app.use(vite.middlewares);

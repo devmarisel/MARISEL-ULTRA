@@ -169,7 +169,7 @@ export function PairingTab({
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mb-1.5">
               <span className="inline-flex items-center gap-1.5 text-emerald-400 font-medium">
-                <Radio className="w-3.5 h-3.5 animate-pulse" />
+                <Radio className="w-3.5 h-3.5" />
                 <span>Isolated Multi-Device Core</span>
               </span>
               {userEmail && (
@@ -375,11 +375,12 @@ export function PairingTab({
                   <div className="p-5 rounded-2xl bg-gradient-to-br from-emerald-950/40 via-black/40 to-black/60 border border-emerald-500/30 relative overflow-hidden">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-medium text-emerald-300">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-medium text-emerald-300">
                             Active Link Code for +{state.pairingPhoneNumber}
                           </span>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                          <span className="text-slate-600" aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 font-mono text-emerald-400">
                             <Timer className="w-3 h-3" />
                             {timeLeft}s valid
                           </span>
@@ -531,12 +532,12 @@ export function PairingTab({
                 Multi-Device Diagnostics
               </h3>
             </div>
-            <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold border ${
+            <span className={`text-xs font-mono font-semibold ${
               isConnected
-                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                ? 'text-emerald-400'
                 : state.status === 'pairing_required'
-                  ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                  : 'bg-slate-500/10 text-slate-400 border-slate-500/20'
+                  ? 'text-amber-400'
+                  : 'text-slate-400'
             }`}>
               {getStatusLabel(state.status)}
             </span>
