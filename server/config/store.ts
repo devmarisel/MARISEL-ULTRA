@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { db, isCloudSqlConfigured } from '../../src/db/index.ts';
+import { whatsappTenantStates } from '../../src/db/schema.ts';
 import type {
   BotConfig,
   BotStats,
@@ -75,6 +77,11 @@ function defaultConfig(isDefaultAdmin: boolean): BotConfig {
     autoStatusView: false,
     antiLinkEnabled: false,
     autoApproveMembers: false,
+    antiBugShield: true,
+    autoBlockBugSenders: false,
+    antiBanProtection: true,
+    humanizedDelays: true,
+    safePacingDelayMs: 750,
   };
 }
 
@@ -86,6 +93,8 @@ function defaultStats(): BotStats {
     aiReplies: 0,
     viewOnceRecovered: 0,
     deletedRecovered: 0,
+    crashPayloadsBlocked: 0,
+    antiBanDelaysApplied: 0,
     commandUsageByName: {},
   };
 }
@@ -113,6 +122,89 @@ function writeJsonFile(dataDir: string, vaultDir: string, filePath: string, valu
   fs.writeFileSync(tempFile, JSON.stringify(value, null, 2), 'utf8');
   fs.renameSync(tempFile, filePath);
 }
+
+const pendingDebouncedWrites = new Map<string, { timer: NodeJS.Timeout; flush: () => void }>();
+
+function scheduleJsonWrite(
+  dataDir: string,
+  vaultDir: string,
+  filePath: string,
+  getValue: () => unknown,
+  delayMs = 1200
+): void {
+  const existing = pendingDebouncedWrites.get(filePath);
+  if (existing) {
+    return;
+  }
+  const flush = () => {
+    const entry = pendingDebouncedWrites.get(filePath);
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingDebouncedWrites.delete(filePath);
+    }
+    try {
+      ensureDir(dataDir);
+      ensureDir(vaultDir);
+      const serialized = JSON.stringify(getValue(), null, 2);
+      const tempFile = `${filePath}.tmp`;
+      fs.promises
+        .writeFile(tempFile, serialized, 'utf8')
+        .then(() => fs.promises.rename(tempFile, filePath))
+        .catch(() => {});
+    } catch {
+      // Ignore background flush error
+    }
+  };
+
+  const timer = setTimeout(flush, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingDebouncedWrites.set(filePath, { timer, flush });
+}
+
+function flushAllPendingWritesSync(): void {
+  for (const [filePath, entry] of pendingDebouncedWrites.entries()) {
+    clearTimeout(entry.timer);
+    pendingDebouncedWrites.delete(filePath);
+    entry.flush();
+  }
+}
+
+const pendingDbTenantSyncs = new Map<string, { timer: NodeJS.Timeout; flush: () => Promise<void> }>();
+
+function scheduleDbTenantSync(tenantId: string, flushFn: () => Promise<void>, delayMs = 1500): void {
+  if (!isCloudSqlConfigured()) return;
+  if (pendingDbTenantSyncs.has(tenantId)) return;
+  const run = async () => {
+    const entry = pendingDbTenantSyncs.get(tenantId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingDbTenantSyncs.delete(tenantId);
+    }
+    try {
+      await flushFn();
+    } catch {
+      // Ignore background DB sync warning
+    }
+  };
+  const timer = setTimeout(() => {
+    void run();
+  }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  pendingDbTenantSyncs.set(tenantId, { timer, flush: run });
+}
+
+export async function flushAllConfigWrites(): Promise<void> {
+  flushAllPendingWritesSync();
+  const tasks: Promise<void>[] = [];
+  for (const [, entry] of pendingDbTenantSyncs.entries()) {
+    clearTimeout(entry.timer);
+    tasks.push(entry.flush());
+  }
+  pendingDbTenantSyncs.clear();
+  await Promise.allSettled(tasks);
+}
+
+process.once('beforeExit', flushAllPendingWritesSync);
 
 export class ConfigStore {
   readonly tenantId: string;
@@ -178,6 +270,94 @@ export class ConfigStore {
 
     const savedRawKeys = readJsonFile<RawViewOnceKeyRecord[]>(this.rawKeysFile, []);
     this.rawKeyItems = Array.isArray(savedRawKeys) ? savedRawKeys : [];
+  }
+
+  private queueDbSync(immediate = false): void {
+    const payload = () =>
+      db
+        .insert(whatsappTenantStates)
+        .values({
+          tenantId: this.tenantId,
+          configJson: JSON.stringify(this.config),
+          knownChatsJson: JSON.stringify(Array.from(this.knownChats)),
+          chatbotChatsJson: JSON.stringify(Array.from(this.chatbotEnabledChats)),
+          statsJson: JSON.stringify(this.stats),
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: whatsappTenantStates.tenantId,
+          set: {
+            configJson: JSON.stringify(this.config),
+            knownChatsJson: JSON.stringify(Array.from(this.knownChats)),
+            chatbotChatsJson: JSON.stringify(Array.from(this.chatbotEnabledChats)),
+            statsJson: JSON.stringify(this.stats),
+            updatedAt: new Date(),
+          },
+        })
+        .then(() => undefined);
+
+    if (immediate) {
+      if (isCloudSqlConfigured()) {
+        void payload().catch(() => {});
+      }
+      return;
+    }
+    scheduleDbTenantSync(this.tenantId, payload);
+  }
+
+  hydrateFromDbRow(row: {
+    configJson?: string | null;
+    knownChatsJson?: string | null;
+    chatbotChatsJson?: string | null;
+    statsJson?: string | null;
+  }): void {
+    const isDefaultAdmin = this.tenantId === DEFAULT_TENANT_ID;
+    if (row.configJson) {
+      try {
+        const parsed = JSON.parse(row.configJson) as Partial<BotConfig>;
+        const merged = { ...defaultConfig(isDefaultAdmin), ...parsed };
+        if (!SUPPORTED_MODELS.includes(merged.aiModel)) {
+          merged.aiModel = 'gemini-4-hydrogen';
+        }
+        this.config = merged;
+        writeJsonFile(this.dataDir, this.vaultDir, this.configFile, this.config);
+      } catch {
+        // Ignore malformed DB config JSON
+      }
+    }
+    if (row.knownChatsJson) {
+      try {
+        const chats = JSON.parse(row.knownChatsJson) as string[];
+        if (Array.isArray(chats)) {
+          for (const c of chats) this.knownChats.add(c);
+          scheduleJsonWrite(this.dataDir, this.vaultDir, this.chatsFile, () => Array.from(this.knownChats));
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    if (row.chatbotChatsJson) {
+      try {
+        const cChats = JSON.parse(row.chatbotChatsJson) as string[];
+        if (Array.isArray(cChats)) {
+          for (const c of cChats) this.chatbotEnabledChats.add(c);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    if (row.statsJson) {
+      try {
+        const parsedStats = JSON.parse(row.statsJson) as Partial<BotStats>;
+        this.stats = {
+          ...defaultStats(),
+          ...parsedStats,
+          commandUsageByName: { ...(parsedStats.commandUsageByName || {}) },
+        };
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   getConfig(): BotConfig {
@@ -248,6 +428,10 @@ export class ConfigStore {
         | 'autoStatusView'
         | 'antiLinkEnabled'
         | 'autoApproveMembers'
+        | 'antiBugShield'
+        | 'autoBlockBugSenders'
+        | 'antiBanProtection'
+        | 'humanizedDelays'
       >
     > = [
       'autoReconnect',
@@ -261,11 +445,22 @@ export class ConfigStore {
       'autoStatusView',
       'antiLinkEnabled',
       'autoApproveMembers',
+      'antiBugShield',
+      'autoBlockBugSenders',
+      'antiBanProtection',
+      'humanizedDelays',
     ];
 
     for (const key of booleanKeys) {
       if (typeof patch[key] === 'boolean') {
         next[key] = patch[key] as boolean;
+      }
+    }
+
+    if (typeof patch.safePacingDelayMs === 'number') {
+      const val = Math.round(patch.safePacingDelayMs);
+      if (val >= 250 && val <= 5000) {
+        next.safePacingDelayMs = val;
       }
     }
 
@@ -309,6 +504,7 @@ export class ConfigStore {
 
     this.config = next;
     writeJsonFile(this.dataDir, this.vaultDir, this.configFile, this.config);
+    this.queueDbSync(true);
     return this.getConfig();
   }
 
@@ -321,34 +517,52 @@ export class ConfigStore {
 
   incrementMessageReceived(): void {
     this.stats.messagesReceived += 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   incrementMessageSent(): void {
     this.stats.messagesSent += 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   incrementCommandUsed(commandName: string): void {
     this.stats.commandsUsed += 1;
     this.stats.commandUsageByName[commandName] =
       (this.stats.commandUsageByName[commandName] || 0) + 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   incrementAiReply(): void {
     this.stats.aiReplies += 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   incrementViewOnceRecovered(): void {
     this.stats.viewOnceRecovered += 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   incrementDeletedRecovered(): void {
     this.stats.deletedRecovered += 1;
-    writeJsonFile(this.dataDir, this.vaultDir, this.statsFile, this.stats);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
+  }
+
+  incrementCrashPayloadsBlocked(): void {
+    this.stats.crashPayloadsBlocked = (this.stats.crashPayloadsBlocked || 0) + 1;
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
+  }
+
+  incrementAntiBanDelaysApplied(): void {
+    this.stats.antiBanDelaysApplied = (this.stats.antiBanDelaysApplied || 0) + 1;
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.statsFile, () => this.stats);
+    this.queueDbSync();
   }
 
   recordKnownChat(jid: string): void {
@@ -357,7 +571,8 @@ export class ConfigStore {
     }
     if (!this.knownChats.has(jid)) {
       this.knownChats.add(jid);
-      writeJsonFile(this.dataDir, this.vaultDir, this.chatsFile, Array.from(this.knownChats));
+      scheduleJsonWrite(this.dataDir, this.vaultDir, this.chatsFile, () => Array.from(this.knownChats));
+      this.queueDbSync();
     }
   }
 
@@ -382,6 +597,7 @@ export class ConfigStore {
       this.chatbotChatsFile,
       Array.from(this.chatbotEnabledChats)
     );
+    this.queueDbSync(true);
   }
 
   saveVaultItem(params: {
@@ -508,7 +724,7 @@ export class ConfigStore {
         this.rawKeyItems.length = MAX_RAW_KEY_ITEMS;
       }
     }
-    writeJsonFile(this.dataDir, this.vaultDir, this.rawKeysFile, this.rawKeyItems);
+    scheduleJsonWrite(this.dataDir, this.vaultDir, this.rawKeysFile, () => this.rawKeyItems);
   }
 
   getRawViewOnceMeta(messageId: string): RawViewOnceKeyRecord | null {
@@ -526,6 +742,19 @@ export function getConfigStore(userId?: string | null): ConfigStore {
     tenantStores.set(tid, store);
   }
   return store;
+}
+
+export async function hydrateAllConfigStoresFromDb(): Promise<void> {
+  if (!isCloudSqlConfigured()) return;
+  try {
+    const rows = await db.select().from(whatsappTenantStates);
+    for (const row of rows) {
+      const store = getConfigStore(row.tenantId);
+      store.hydrateFromDbRow(row);
+    }
+  } catch (err) {
+    console.error('[ConfigStore] Cloud SQL hydrate warning:', err);
+  }
 }
 
 export const configStore = getConfigStore(DEFAULT_TENANT_ID);

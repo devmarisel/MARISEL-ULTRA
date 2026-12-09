@@ -8,6 +8,16 @@ import type {
   CommandMediaAttachment,
 } from '../types.ts';
 
+export interface InteractiveButtonPayload {
+  title?: string;
+  body: string;
+  footer?: string;
+  buttons: Array<{
+    id: string;
+    text: string;
+  }>;
+}
+
 export interface CommandContext {
   userId?: string;
   store?: ConfigStore;
@@ -19,6 +29,7 @@ export interface CommandContext {
   pushName: string;
   isGroup: boolean;
   isOwner: boolean;
+  isPlatformAdmin?: boolean;
   prefix: string;
   commandName: string;
   args: string[];
@@ -27,13 +38,18 @@ export interface CommandContext {
   config: BotConfig;
   reply: (text: string) => Promise<void>;
   sendToChat: (jid: string, content: AnyMessageContent, quoted?: WAMessage) => Promise<void>;
+  sendButtons?: (jid: string, payload: InteractiveButtonPayload, quoted?: WAMessage) => Promise<void>;
   sendOwnerDm: (content: AnyMessageContent) => Promise<boolean>;
   attachMedia?: (media: CommandMediaAttachment) => void;
   getRuntimeState: () => BotRuntimeState;
   getKnownChats: () => string[];
+  getPairedSelfChatsCount?: () => number;
   lookupCachedMessage?: (messageId: string) => WAMessage | undefined;
   isWithheldViewOnce?: (messageId: string) => boolean;
   broadcastMessage: (
+    text: string
+  ) => Promise<{ total: number; sent: number; failed: number }>;
+  broadcastToAllPairedSelfChats?: (
     text: string
   ) => Promise<{ total: number; sent: number; failed: number }>;
   onConfigChanged: () => void;

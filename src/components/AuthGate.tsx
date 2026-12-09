@@ -26,6 +26,12 @@ interface AuthenticatedUserInfo {
   userId?: string;
   email: string;
   role: 'admin' | 'user';
+  plan?: 'trial' | 'pro' | 'unlimited';
+  trialStartedAt?: string;
+  trialExpiresAt?: string | null;
+  daysRemaining?: number;
+  hoursRemaining?: number;
+  isTrialExpired?: boolean;
 }
 
 interface AuthGateProps {
@@ -42,9 +48,9 @@ const ECOSYSTEM_PILLARS = [
   {
     id: 'bot',
     title: 'Isolated WhatsApp Bot Core',
-    metric: '651 Live Commands',
+    metric: '10-Day Free Trial',
     summary:
-      'Every account runs an isolated WhatsApp Multi-Device session, View-Once decryption vault, and inline .play full-track player.',
+      'Every new account unlocks a full 10-day free trial with isolated WhatsApp Multi-Device pairing, View-Once vault, and full-track music.',
     icon: Smartphone,
     image: HERO_IMG,
   },
@@ -68,7 +74,7 @@ const ECOSYSTEM_PILLARS = [
   },
 ] as const;
 
-export function AuthGate({ onAuthenticated }: AuthGateProps) {
+export function AuthGate({ authStatus, onAuthenticated }: AuthGateProps) {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -78,6 +84,7 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [activePillar, setActivePillar] = useState<string>('bot');
   const [liveCmdCount, setLiveCmdCount] = useState<number>(651);
+  const maintenance = authStatus?.maintenance;
 
   useEffect(() => {
     let active = true;
@@ -375,9 +382,22 @@ export function AuthGate({ onAuthenticated }: AuthGateProps) {
               <p className="text-xs text-slate-400 mt-1">
                 {mode === 'signin'
                   ? 'Access your private WhatsApp bot pairing, cloud files, AI studio, and tools.'
-                  : 'Instant activation with your own isolated WhatsApp device session and cloud storage.'}
+                  : 'Starts with a full 10-day free trial — private WhatsApp pairing, AI studio, and cloud storage.'}
               </p>
             </div>
+
+            {maintenance?.enabled && (
+              <div
+                role="status"
+                className="mb-5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3.5 text-amber-200 text-xs flex items-start gap-2.5"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-amber-300">Scheduled Maintenance Active</p>
+                  <p className="text-amber-200/85 mt-0.5">{maintenance.message}</p>
+                </div>
+              </div>
+            )}
 
             <div className="flex bg-[#0F1726] p-1 rounded-xl mb-6 border border-white/[0.06]">
               <button

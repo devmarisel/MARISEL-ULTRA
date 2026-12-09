@@ -43,19 +43,19 @@ interface MusicStudioTabProps {
   apiFetch: <T>(url: string, init?: RequestInit) => Promise<T>;
 }
 
-const FALLBACK_COVER = '/src/assets/images/music_studio_cover.jpg';
+const FALLBACK_COVER = '/assets/images/music_studio_cover.jpg';
 const FAVORITES_STORAGE_KEY = 'marisel_music_favorites_v1';
 
 const GENRE_FILTERS = [
   { label: 'Trending', query: 'Top Global Hits' },
-  { label: 'Afrobeats', query: 'Afrobeats Burna Boy Rema Asake' },
-  { label: 'Hip-Hop / Rap', query: 'Hip Hop Kendrick Travis' },
-  { label: 'Amapiano', query: 'Amapiano South Africa' },
-  { label: 'Electronic', query: 'Electronic Synthwave' },
-  { label: 'R&B / Soul', query: 'R&B Soul The Weeknd' },
-  { label: 'Reggae', query: 'Reggae Dancehall' },
+  { label: 'Afrobeats', query: 'Afrobeats' },
+  { label: 'Hip-Hop / Rap', query: 'Chart: Hip-Hop' },
+  { label: 'Amapiano', query: 'Amapiano' },
+  { label: 'Pop Hits', query: 'Chart: Pop Hits' },
+  { label: 'R&B / Soul', query: 'Chart: R&B' },
+  { label: 'Electronic', query: 'Chart: Electronic' },
+  { label: 'Reggae', query: 'Chart: Reggae' },
   { label: 'Lo-Fi Chill', query: 'Lofi chill beats' },
-  { label: 'Gospel', query: 'Gospel worship praise' },
 ];
 
 type EqPreset = 'flat' | 'bass' | 'vocal' | '8d' | 'custom';
@@ -98,6 +98,7 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [bufferingId, setBufferingId] = useState<string | null>(null);
   const [filterMode, setFilterMode] = useState<'all' | 'full' | 'favorites'>('all');
 
   // Lyrics panel state
@@ -440,6 +441,7 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
       if (isPlaying) {
         audioRef.current?.pause();
         setIsPlaying(false);
+        setBufferingId(null);
       } else {
         audioRef.current?.play().catch(() => {});
         setIsPlaying(true);
@@ -448,6 +450,7 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
     }
 
     setCurrentTrack(track);
+    setBufferingId(track.id);
     setIsPlaying(true);
     setError(null);
     if (audioRef.current) {
@@ -455,6 +458,7 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
       audioRef.current.volume = isMuted ? 0 : volume;
       audioRef.current.playbackRate = playbackRate;
       audioRef.current.play().catch(() => {
+        setBufferingId(null);
         setError(`Unable to stream "${track.title}". Try downloading MP3 directly.`);
         setIsPlaying(false);
       });
@@ -610,6 +614,11 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
         crossOrigin="anonymous"
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleTimeUpdate}
+        onCanPlay={() => setBufferingId(null)}
+        onPlaying={() => setBufferingId(null)}
+        onWaiting={() => {
+          if (currentTrack) setBufferingId(currentTrack.id);
+        }}
         onEnded={() => {
           if (!isLooping) {
             handleNextTrack();
@@ -624,13 +633,13 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
           <div>
             <p className="text-xs font-medium text-emerald-400 flex items-center gap-1.5">
               <Music className="w-3.5 h-3.5" />
-              <span>Audius Full Masters · Global Chart Catalog · Same-Origin Spatial DSP</span>
+              <span>Live Global Charts · Full-Length MP3 Engine · Spatial DSP</span>
             </p>
             <h1 className="text-xl md:text-2xl font-semibold text-white tracking-tight mt-1">
               Web Music Studio
             </h1>
             <p className="text-sm text-slate-400 mt-1 max-w-2xl">
-              Stream verified full-length masters and global chart tracks with real-time 3-band Web Audio DSP, orbital spatial spectrum, speed/pitch shift, live lyrics, and instant MP3 downloads.
+              Stream current global & Afrobeats chart hits in full length with real-time 3-band Web Audio DSP, orbital spatial spectrum, speed/pitch shift, live lyrics, and instant MP3 downloads.
             </p>
           </div>
 
@@ -746,11 +755,17 @@ export function MusicStudioTab({ apiFetch }: MusicStudioTabProps) {
               <div className="min-w-0">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-400">
                   <Activity className="w-3.5 h-3.5" />
-                  <span>{isPlaying ? 'Spatial Audio DSP Active' : 'Track Loaded'}</span>
+                  <span>
+                    {bufferingId === currentTrack.id
+                      ? 'Resolving Full-Length MP3...'
+                      : isPlaying
+                        ? 'Spatial Audio DSP Active'
+                        : 'Track Loaded'}
+                  </span>
                 </span>
                 <h3 className="text-sm font-semibold text-white truncate">{currentTrack.title}</h3>
                 <p className="text-xs text-slate-400 truncate">
-                  {currentTrack.artist} · {currentTrack.isFullTrack ? 'Full Master' : 'Chart Preview'}
+                  {currentTrack.artist} · {currentTrack.isFullTrack ? 'Full Track' : 'Chart Preview'}
                 </p>
               </div>
             </div>

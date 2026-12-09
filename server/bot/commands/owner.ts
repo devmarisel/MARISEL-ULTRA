@@ -83,7 +83,8 @@ export function registerOwnerCommands(): void {
     name: 'broadcast',
     aliases: ['bc'],
     category: 'Owner',
-    description: 'Broadcast an announcement to all known active chats (Owner only)',
+    description:
+      'Safely broadcast an announcement only to paired bots’ "Message Yourself" self-chats (never spams contacts or groups)',
     usage: 'broadcast <message>',
     ownerOnly: true,
     cooldownSec: 10,
@@ -91,33 +92,46 @@ export function registerOwnerCommands(): void {
       const message = ctx.rawArgs.trim();
       if (!message) {
         await ctx.reply(
-          `Please specify a broadcast message.\nUsage: \`${ctx.prefix}broadcast Maintenance complete.\``
+          `Please specify a broadcast message.\nUsage: \`${ctx.prefix}broadcast New update is live!\``
         );
         return;
       }
 
-      const targets = ctx.getKnownChats();
-      if (targets.length === 0) {
-        await ctx.reply('No known chats have been recorded yet for broadcast.');
+      const usePlatformSelfChats =
+        Boolean(ctx.isPlatformAdmin) &&
+        typeof ctx.broadcastToAllPairedSelfChats === 'function';
+      const pairedCount = ctx.getPairedSelfChatsCount?.() ?? 1;
+
+      if (usePlatformSelfChats && pairedCount === 0) {
+        await ctx.reply(
+          'No paired WhatsApp bots are currently connected to receive a Message Yourself broadcast.'
+        );
         return;
       }
 
       await ctx.reply(
-        `Starting broadcast to ${targets.length} recorded chat(s)...`
+        usePlatformSelfChats
+          ? `📣 Dispatching safe broadcast to ${pairedCount} paired bot user(s) via their "Message Yourself" self-chat...`
+          : `📣 Sending safe announcement to your paired "Message Yourself" self-chat...`
       );
-      const result = await ctx.broadcastMessage(message);
+
+      const result = usePlatformSelfChats
+        ? await ctx.broadcastToAllPairedSelfChats!(message)
+        : await ctx.broadcastMessage(message);
+
       ctx.logEvent(
         'command',
         'success',
-        `Broadcast sent by ${ctx.senderPhone}: ${result.sent}/${result.total} delivered`,
+        `Message-Yourself broadcast sent by ${ctx.senderPhone}: ${result.sent}/${result.total} delivered`,
         ctx.senderPhone
       );
       await ctx.reply(
         [
-          `*Broadcast Complete*`,
-          `• Total Targets: ${result.total}`,
+          `✅ *Broadcast Complete (Message Yourself Only)*`,
+          `• Paired Self-Chat Targets: ${result.total}`,
           `• Delivered: ${result.sent}`,
           `• Failed: ${result.failed}`,
+          `• External Contacts/Groups Spammed: 0 (Protected)`,
         ].join('\n')
       );
     },
@@ -494,7 +508,7 @@ export function registerOwnerCommands(): void {
   commandRegistry.register({
     name: 'knownchats',
     category: 'Owner',
-    description: 'Show count of recorded active chats eligible for broadcast',
+    description: 'Show recorded chats and safe paired Message-Yourself broadcast targets',
     usage: 'knownchats',
     ownerOnly: true,
     cooldownSec: 2,
@@ -502,8 +516,13 @@ export function registerOwnerCommands(): void {
       const chats = ctx.getKnownChats();
       const groups = chats.filter((j) => j.endsWith('@g.us')).length;
       const dms = chats.length - groups;
+      const pairedTargets = ctx.getPairedSelfChatsCount?.() ?? 1;
       await ctx.reply(
-        `*Known Chats*: ${chats.length} total (${dms} direct, ${groups} groups)`
+        [
+          `*Chat Telemetry*`,
+          `• Paired Message-Yourself Targets: ${pairedTargets}`,
+          `• Recorded Chats (DM/Group): ${chats.length} (${dms} direct, ${groups} groups)`,
+        ].join('\n')
       );
     },
   });
@@ -526,6 +545,35 @@ export function registerOwnerCommands(): void {
       }
       await ctx.sendToChat(`${phone}@s.whatsapp.net`, { text });
       await ctx.reply(`Message delivered to +${phone}.`);
+    },
+  });
+
+  commandRegistry.register({
+    name: 'selfnote',
+    aliases: ['note', 'savemyself'],
+    category: 'Owner',
+    description: 'Save a formatted personal note directly to your WhatsApp Message-Yourself chat',
+    usage: 'selfnote <your note>',
+    ownerOnly: true,
+    cooldownSec: 2,
+    execute: async (ctx) => {
+      const noteText = ctx.rawArgs.trim();
+      if (!noteText) {
+        await ctx.reply(`Usage: \`${ctx.prefix}selfnote Renew API keys on Friday\``);
+        return;
+      }
+      const formatted = [
+        `📝 *Personal Note (${ctx.config.botName})*`,
+        `🕒 ${new Date().toLocaleString()}`,
+        ``,
+        noteText,
+      ].join('\n');
+      const result = await ctx.broadcastMessage(formatted);
+      if (result.sent > 0) {
+        await ctx.reply(`✅ Saved note directly to your *Message Yourself* chat.`);
+      } else {
+        await ctx.reply(`⚠️ Could not deliver note to your Message-Yourself chat.`);
+      }
     },
   });
 }

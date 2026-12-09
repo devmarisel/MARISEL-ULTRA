@@ -1,5 +1,6 @@
 import dns from 'dns/promises';
 import os from 'os';
+import { userManager } from '../../auth/userManager.ts';
 import { commandRegistry } from '../commandRegistry.ts';
 import {
   ALL_CATEGORIES,
@@ -611,24 +612,95 @@ export function registerGeneralCommands(): void {
   });
 
   commandRegistry.register({
-    name: 'topcmds',
+    name: 'syshealth',
+    aliases: ['health', 'diagnostics'],
     category: 'General',
-    description: 'Show the most frequently executed commands on this bot',
-    usage: 'topcmds',
+    description: 'Run full bot, battery, memory, shield, and uptime health diagnostics',
+    usage: 'syshealth',
     ownerOnly: false,
     cooldownSec: 3,
     execute: async (ctx) => {
-      const entries = Object.entries(ctx.getRuntimeState().stats.commandUsageByName)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 12);
-      if (entries.length === 0) {
-        await ctx.reply('No commands have been recorded yet.');
+      const state = ctx.getRuntimeState();
+      const mem = process.memoryUsage();
+      const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
+      const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
+      const serverUp = formatDuration(process.uptime() * 1000);
+      const waUp = state.connectedAt
+        ? formatDuration(Date.now() - new Date(state.connectedAt).getTime())
+        : 'Offline';
+      const batteryStr =
+        state.batteryLevel !== undefined && state.batteryLevel !== null
+          ? `${state.batteryLevel}% (${state.phonePlugged ? '🔌 Charging' : '🔋 Battery'})`
+          : 'Awaiting phone sync';
+
+      await ctx.reply(
+        [
+          `🩺 *${ctx.config.botName} System Health*`,
+          `• 📡 WhatsApp Link: *${state.status.toUpperCase()}* (${state.devicePlatform || os.platform()})`,
+          `• 🔋 Phone Battery: ${batteryStr}`,
+          `• ⏱️ Session Uptime: ${waUp} · Server: ${serverUp}`,
+          `• 🧠 Memory Usage: ${heapMb} MB heap · ${rssMb} MB RSS`,
+          `• 🛡️ Anti-Bug Shield: ${state.stats.crashPayloadsBlocked || 0} blocked · ${state.stats.antiBanDelaysApplied || 0} paced`,
+          `• 🤖 AI Engine: ${state.geminiConfigured ? `Ready (${ctx.config.aiModel})` : 'Key Required'}`,
+          `• ⚙️ Commands Loaded: ${state.totalCommandsCount}`,
+        ].join('\n')
+      );
+    },
+  });
+
+  commandRegistry.register({
+    name: 'plan',
+    aliases: ['trial', 'subscription'],
+    category: 'General',
+    description: 'Check your 10-day free trial status, remaining days, or Pro plan tier',
+    usage: 'plan',
+    ownerOnly: false,
+    cooldownSec: 3,
+    execute: async (ctx) => {
+      const safe = ctx.userId ? userManager.getSafeUserById(ctx.userId) : undefined;
+      if (!safe) {
+        await ctx.reply(
+          `💎 *${ctx.config.botName} Membership*\n• Active Tier: 10-Day Free Trial / Multi-Device Sandbox\n• Commands Loaded: ${commandRegistry.count()}`
+        );
         return;
       }
-      const lines = entries.map(
-        ([name, count], idx) => `${idx + 1}. \`${ctx.prefix}${name}\` — ${count} runs`
+
+      if (safe.role === 'admin' || safe.plan === 'unlimited') {
+        await ctx.reply(
+          [
+            `👑 *${ctx.config.botName} Unlimited Plan*`,
+            `• Account: ${safe.email}`,
+            `• Plan Tier: *UNLIMITED ADMIN*`,
+            `• Expiration: Never expires`,
+          ].join('\n')
+        );
+        return;
+      }
+
+      if (safe.plan === 'pro') {
+        await ctx.reply(
+          [
+            `💎 *${ctx.config.botName} Pro Membership*`,
+            `• Account: ${safe.email}`,
+            `• Plan Tier: *PRO ACTIVE*`,
+            `• Status: Full access unlocked`,
+          ].join('\n')
+        );
+        return;
+      }
+
+      const expLabel = safe.trialExpiresAt
+        ? new Date(safe.trialExpiresAt).toLocaleDateString()
+        : 'Active 10-day window';
+      await ctx.reply(
+        [
+          `⏳ *${ctx.config.botName} 10-Day Free Trial*`,
+          `• Account: ${safe.email}`,
+          `• Remaining Time: *${safe.daysRemaining} day(s)* (${safe.hoursRemaining}h left)`,
+          `• Status: ${safe.isTrialExpired ? '❌ Trial Expired' : '✅ Active Trial'}`,
+          `• Ends On: ${expLabel}`,
+        ].join('\n')
       );
-      await ctx.reply(`*Top Commands*\n\n${lines.join('\n')}`);
     },
   });
 

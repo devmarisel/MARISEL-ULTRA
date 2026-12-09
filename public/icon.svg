@@ -1,16 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
     <linearGradient id="mxGrad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#10B981" />
-      <stop offset="100%" stop-color="#38BDF8" />
+      <stop offset="0%" stop-color="#06B6D4" />
+      <stop offset="45%" stop-color="#8B5CF6" />
+      <stop offset="78%" stop-color="#EC4899" />
+      <stop offset="100%" stop-color="#F59E0B" />
     </linearGradient>
     <linearGradient id="mxBg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0B1322" />
-      <stop offset="100%" stop-color="#05080F" />
+      <stop offset="0%" stop-color="#0C1328" />
+      <stop offset="100%" stop-color="#050814" />
     </linearGradient>
   </defs>
   <rect width="128" height="128" rx="28" fill="url(#mxBg)" />
-  <rect x="6" y="6" width="116" height="116" rx="24" stroke="url(#mxGrad)" stroke-opacity="0.45" stroke-width="3" />
+  <rect x="6" y="6" width="116" height="116" rx="24" stroke="url(#mxGrad)" stroke-opacity="0.65" stroke-width="4" />
   <path d="M26 94V34L64 68L102 34V94" stroke="url(#mxGrad)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" />
   <path d="M48 76L80 100M80 76L48 100" stroke="#38BDF8" stroke-width="7" stroke-linecap="round" />
 </svg>

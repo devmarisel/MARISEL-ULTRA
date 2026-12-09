@@ -53,6 +53,11 @@ export interface BotConfig {
   autoStatusView: boolean;
   antiLinkEnabled: boolean;
   autoApproveMembers: boolean;
+  antiBugShield: boolean;
+  autoBlockBugSenders: boolean;
+  antiBanProtection: boolean;
+  humanizedDelays: boolean;
+  safePacingDelayMs: number;
 }
 
 export interface BotStats {
@@ -62,6 +67,8 @@ export interface BotStats {
   aiReplies: number;
   viewOnceRecovered: number;
   deletedRecovered: number;
+  crashPayloadsBlocked: number;
+  antiBanDelaysApplied: number;
   commandUsageByName: Record<string, number>;
 }
 
@@ -98,10 +105,14 @@ export interface BotRuntimeState {
   reconnectAttempt: number;
   lastLatencyMs: number | null;
   knownChatsCount: number;
+  pairedSelfChatsCount?: number;
   activeAiContextsCount: number;
   totalCommandsCount: number;
   vaultCount: number;
   geminiConfigured: boolean;
+  batteryLevel?: number | null;
+  phonePlugged?: boolean | null;
+  devicePlatform?: string | null;
   config: BotConfig;
   stats: BotStats;
 }

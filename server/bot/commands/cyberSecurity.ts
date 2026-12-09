@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import net from 'net';
 import tls from 'tls';
 import { commandRegistry, type CommandContext } from '../commandRegistry.ts';
+import { inspectMessageForCrashPayload, inspectTextPayload } from '../antiCrash.ts';
+import { getConfigStore } from '../../config/store.ts';
 
 const EICAR_SIGNATURE =
   'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
@@ -842,6 +844,191 @@ export function registerCyberSecurityCommands(): void {
       } catch (err) {
         await ctx.reply(`Could not inspect URL: ${err instanceof Error ? err.message : 'Network error'}`);
       }
+    }
+  );
+
+  reg(
+    'shield',
+    'View & manage Anti-Crash Bug Shield & Anti-Ban defenses',
+    'shield [on|off|autoblock on|autoblock off]',
+    async (ctx) => {
+      const store = ctx.store || getConfigStore(ctx.userId);
+      const config = store.getConfig();
+      const stats = store.getStats();
+      const arg = ctx.rawArgs.trim().toLowerCase();
+
+      if (arg === 'on' || arg === 'enable') {
+        if (!ctx.isOwner) {
+          await ctx.reply('Only the bot owner can configure shield settings.');
+          return;
+        }
+        store.updateConfig({ antiBugShield: true, antiBanProtection: true });
+        await ctx.reply('🛡️ *Anti-Bug Shield & Anti-Ban Protection ACTIVATED*\n\nMalicious crash codes (virtex/trava) and automated ban triggers are actively blocked.');
+        return;
+      }
+
+      if (arg === 'off' || arg === 'disable') {
+        if (!ctx.isOwner) {
+          await ctx.reply('Only the bot owner can configure shield settings.');
+          return;
+        }
+        store.updateConfig({ antiBugShield: false });
+        await ctx.reply('⚠️ *Anti-Bug Shield DEACTIVATED*\n\nWhatsApp client is no longer protected against crash payloads.');
+        return;
+      }
+
+      if (arg === 'autoblock on' || arg === 'autoblock enable') {
+        if (!ctx.isOwner) {
+          await ctx.reply('Only the bot owner can configure shield settings.');
+          return;
+        }
+        store.updateConfig({ autoBlockBugSenders: true });
+        await ctx.reply('🚫 *Auto-Block Bug Attackers ACTIVATED*\n\nSenders of crash codes will be instantly blocked.');
+        return;
+      }
+
+      if (arg === 'autoblock off' || arg === 'autoblock disable') {
+        if (!ctx.isOwner) {
+          await ctx.reply('Only the bot owner can configure shield settings.');
+          return;
+        }
+        store.updateConfig({ autoBlockBugSenders: false });
+        await ctx.reply('ℹ️ *Auto-Block Bug Attackers DEACTIVATED*\n\nAttackers will be deflected and deleted from groups, but not automatically blocked.');
+        return;
+      }
+
+      const pfx = ctx.prefix;
+      const text = [
+        `*🛡️ ${config.botName} CYBER DEFENSE SHIELD*`,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `• *Anti-Bug (Trava Zap / Virtex) Shield:* ${config.antiBugShield ? '🟢 ACTIVE' : '🔴 DISABLED'}`,
+        `• *Auto-Block Attackers:* ${config.autoBlockBugSenders ? '🟢 ACTIVE' : '⚪ OFF'}`,
+        `• *Anti-Ban Outbound Engine:* ${config.antiBanProtection ? '🟢 ACTIVE' : '🔴 DISABLED'}`,
+        `• *Humanized Typing & Voice Presence:* ${config.humanizedDelays ? '🟢 ON' : '⚪ OFF'}`,
+        `• *Safe Pacing Interval:* ${config.safePacingDelayMs || 750}ms`,
+        ``,
+        `*📊 Defense Statistics:*`,
+        `• Crash Payloads Intercepted: *${(stats.crashPayloadsBlocked || 0).toLocaleString()}*`,
+        `• Anti-Ban Pacing Delays Applied: *${(stats.antiBanDelaysApplied || 0).toLocaleString()}*`,
+        ``,
+        `*ℹ️ Official Meta API vs Unofficial Companion:*`,
+        `Meta Cloud API requires an official Meta Business Manager, per-message charges, and cannot use the mobile app. Companion Web bots connect over WhatsApp Web. Our Anti-Ban defense keeps your account safe by simulating natural human typing presence, anti-burst queuing, and safe broadcast pacing.`,
+        ``,
+        `*⚡ Quick Controls:*`,
+        `• \`${pfx}shield on\` / \`${pfx}shield off\``,
+        `• \`${pfx}shield autoblock on\` / \`${pfx}shield autoblock off\``,
+        `• \`${pfx}antiban on\` / \`${pfx}antiban off\``,
+        `• \`${pfx}inspectbug\` (reply to suspicious text to test it)`,
+      ].join('\n');
+
+      await ctx.reply(text);
+    }
+  );
+
+  reg(
+    'antibug',
+    'Alias for .shield — Anti-crash protection',
+    'antibug [on|off]',
+    async (ctx) => {
+      const arg = ctx.rawArgs.trim().toLowerCase();
+      if (arg) {
+        const store = ctx.store || getConfigStore(ctx.userId);
+        const sub = arg === '1' || arg === 'on' ? 'on' : arg === '0' || arg === 'off' ? 'off' : arg;
+        if (!ctx.isOwner) {
+          await ctx.reply('Only the bot owner can configure shield settings.');
+          return;
+        }
+        store.updateConfig({ antiBugShield: sub === 'on' });
+        await ctx.reply(`🛡️ Anti-Bug Shield is now ${sub === 'on' ? 'ENABLED' : 'DISABLED'}.`);
+        return;
+      }
+      await commandRegistry.get('shield')?.execute(ctx);
+    }
+  );
+
+  reg(
+    'antiban',
+    'Configure Anti-Ban pacing and presence simulation',
+    'antiban [on|off|pacing <ms>]',
+    async (ctx) => {
+      const arg = ctx.rawArgs.trim().toLowerCase();
+      if (!arg) {
+        await commandRegistry.get('shield')?.execute(ctx);
+        return;
+      }
+
+      if (!ctx.isOwner) {
+        await ctx.reply('Only the bot owner can configure anti-ban protection.');
+        return;
+      }
+
+      const store = ctx.store || getConfigStore(ctx.userId);
+
+      if (arg === 'on' || arg === 'enable') {
+        store.updateConfig({ antiBanProtection: true, humanizedDelays: true });
+        await ctx.reply('✅ Anti-Ban outbound pacing and humanized presence enabled.');
+        return;
+      }
+
+      if (arg === 'off' || arg === 'disable') {
+        store.updateConfig({ antiBanProtection: false });
+        await ctx.reply('⚠️ Anti-Ban protection turned OFF (instant sending mode).');
+        return;
+      }
+
+      const matchPacing = arg.match(/^pacing\s+(\d+)$/);
+      if (matchPacing) {
+        const ms = parseInt(matchPacing[1], 10);
+        if (ms < 250 || ms > 5000) {
+          await ctx.reply('Pacing delay must be between 250ms and 5000ms.');
+          return;
+        }
+        store.updateConfig({ safePacingDelayMs: ms });
+        await ctx.reply(`✅ Safe anti-ban pacing delay set to *${ms}ms*.`);
+        return;
+      }
+
+      await ctx.reply(`Usage: \`${ctx.prefix}antiban on\`, \`${ctx.prefix}antiban off\`, or \`${ctx.prefix}antiban pacing 800\``);
+    }
+  );
+
+  reg(
+    'inspectbug',
+    'Inspect a text or quoted message for malicious crash/virtex patterns',
+    'inspectbug [or reply to message]',
+    async (ctx) => {
+      const raw = getInputOrQuoted(ctx);
+      if (!raw) {
+        await ctx.reply('Reply to a message or provide text: `.inspectbug <text>`');
+        return;
+      }
+
+      const store = ctx.store || getConfigStore(ctx.userId);
+      const textCheck = inspectTextPayload(raw);
+      const isDangerous = Boolean(textCheck && textCheck.isCrash);
+
+      const invisibleMatches = raw.match(/[\u200B-\u200D\uFEFF\u200E\u200F\u202A-\u202E\u2060-\u206F\u0000-\u0008\u000B\u000C\u000E-\u001F]/g);
+      const zalgoMatches = raw.match(/[\u0300-\u036F\u1AB0-\u1AFF\u1DC0-\u1DFF\u20D0-\u20FF\uFE20-\uFE2F]/g);
+
+      const report = [
+        `*🔬 PAYLOAD & CRASH CODE INSPECTION REPORT*`,
+        `━━━━━━━━━━━━━━━━━━━━`,
+        `• *Verdict:* ${isDangerous ? '🚨 MALICIOUS CRASH PAYLOAD DETECTED' : '✅ SAFE / BENIGN'}`,
+        isDangerous ? `• *Threat Reason:* ${textCheck?.reason}` : '',
+        isDangerous ? `• *Exploit Type:* ${textCheck?.type}` : '',
+        `• Character Count: ${raw.length.toLocaleString()}`,
+        `• Zero-Width / Invisible Chars: ${invisibleMatches ? invisibleMatches.length : 0}`,
+        `• Stacked Zalgo Diacritics: ${zalgoMatches ? zalgoMatches.length : 0}`,
+        `• Repetitive Overflow Test: ${/(.)\1{100,}/.test(raw) ? '⚠️ Warning' : 'Normal'}`,
+        ``,
+        isDangerous
+          ? `🛡️ *Action:* If Anti-Bug Shield is enabled, ${store.getConfig().botName} automatically drops this payload before your WhatsApp client can crash.`
+          : `This text does not exhibit WhatsApp freeze/trava zap characteristics.`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      await ctx.reply(report);
     }
   );
 }

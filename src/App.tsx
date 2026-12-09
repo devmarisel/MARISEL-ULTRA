@@ -5,9 +5,11 @@ import {
   Eye,
   Film,
   LayoutDashboard,
+  LayoutGrid,
   Lock,
   Megaphone,
   Menu,
+  MessageSquare,
   Mic,
   MicOff,
   Music,
@@ -31,10 +33,12 @@ import {
   Sun,
   Moon,
   Languages,
+  Code2,
+  ShieldCheck,
 } from 'lucide-react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { io, type Socket } from 'socket.io-client';
-import { auth, syncUserFirestoreProfile } from './lib/firebase';
+import { auth, syncUserFirestoreProfile, testFirestoreConnection } from './lib/firebase';
 import { AuthGate } from './components/AuthGate';
 import { AiEngineTab } from './components/AiEngineTab';
 import { BroadcastLogsTab } from './components/BroadcastLogsTab';
@@ -55,6 +59,9 @@ import { UltraHubTab } from './components/UltraHubTab';
 import { AppForgeCloudTab } from './components/AppForgeCloudTab';
 import { CommunityAcademyTab } from './components/CommunityAcademyTab';
 import { BusinessGameApiTab } from './components/BusinessGameApiTab';
+import { WhatsAppWebTab } from './components/WhatsAppWebTab';
+import { WebDevSandboxTab } from './components/WebDevSandboxTab';
+import { TermsRulesTab } from './components/TermsRulesTab';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import {
   MariselLogo,
@@ -67,22 +74,29 @@ import { getStatusLabel } from './lib/format';
 import type {
   ActivityLogEntry,
   AuthStatus,
+  AuthUserInfo,
   BotConfig,
   BotRuntimeState,
   CommandItem,
   CommandMediaAttachment,
   DashboardTab,
+  MaintenanceStatus,
   ViewOnceVaultItem,
+  WaChatMessage,
+  WaChatSummary,
+  WaSocketEvent,
 } from './types';
 
 const EMBLEM_SRC = '/assets/images/marisel_brand_emblem_1795799722725.jpg';
 
-type AccentTheme = 'emerald' | 'sky' | 'violet' | 'amber';
+type AccentTheme = 'prismatic' | 'sunset' | 'ocean' | 'berry' | 'amber' | 'emerald';
 const ACCENT_THEMES: Array<{ id: AccentTheme; label: string; dot: string }> = [
-  { id: 'emerald', label: 'Emerald', dot: 'bg-emerald-500' },
-  { id: 'sky', label: 'Cyan Sky', dot: 'bg-sky-500' },
-  { id: 'violet', label: 'Violet', dot: 'bg-violet-500' },
-  { id: 'amber', label: 'Solar Amber', dot: 'bg-amber-500' },
+  { id: 'prismatic', label: 'Prismatic Spectrum', dot: 'bg-indigo-500' },
+  { id: 'sunset', label: 'Solar Sunset', dot: 'bg-rose-500' },
+  { id: 'ocean', label: 'Electric Ocean', dot: 'bg-cyan-500' },
+  { id: 'berry', label: 'Neon Berry', dot: 'bg-fuchsia-500' },
+  { id: 'amber', label: 'Gold Horizon', dot: 'bg-amber-500' },
+  { id: 'emerald', label: 'Emerald Mint', dot: 'bg-emerald-500' },
 ];
 
 export default function App() {
@@ -90,13 +104,44 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
+  const [activeTab, setActiveTab] = useState<DashboardTab>(() => {
+    if (typeof window === 'undefined') return 'overview';
+    const param = new URLSearchParams(window.location.search).get('tab');
+    const validTabs: DashboardTab[] = [
+      'overview',
+      'whatsapp-web',
+      'appforge-cloud',
+      'community-academy',
+      'business-games-api',
+      'ultra-hub',
+      'tools-studio',
+      'ai-sandbox',
+      'scheduler',
+      'integrations',
+      'pairing',
+      'music-studio',
+      'movie-studio',
+      'vault',
+      'commands',
+      'ai',
+      'ai-dev-copilot',
+      'broadcast',
+      'settings',
+      'dev-sandbox',
+      'terms-rules',
+      'admin',
+    ];
+    return validTabs.includes(param as DashboardTab) ? (param as DashboardTab) : 'overview';
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [botState, setBotState] = useState<BotRuntimeState | null>(null);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [commands, setCommands] = useState<CommandItem[]>([]);
   const [vaultItems, setVaultItems] = useState<ViewOnceVaultItem[]>([]);
+  const [waChats, setWaChats] = useState<WaChatSummary[]>([]);
+  const [waMessagesByChat, setWaMessagesByChat] = useState<Record<string, WaChatMessage[]>>({});
+  const [socketRef, setSocketRef] = useState<Socket | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
@@ -106,6 +151,7 @@ export default function App() {
     level: 'info' | 'warning' | 'critical';
     sender?: string;
   } | null>(null);
+  const [maintenance, setMaintenance] = useState<MaintenanceStatus | null>(null);
   const [bannerNotice, setBannerNotice] = useState<{
     type: 'error' | 'success';
     text: string;
@@ -125,7 +171,13 @@ export default function App() {
   );
   const [accentTheme, setAccentTheme] = useState<AccentTheme>(() => {
     const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('mx_accent') : null;
-    return saved === 'sky' || saved === 'violet' || saved === 'amber' ? saved : 'emerald';
+    return saved === 'sunset' ||
+      saved === 'ocean' ||
+      saved === 'berry' ||
+      saved === 'amber' ||
+      saved === 'emerald'
+      ? saved
+      : 'prismatic';
   });
   const [lang, setLang] = useState<AppLang>(() => {
     const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('mx_lang') : null;
@@ -172,6 +224,17 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const nextUrl =
+        activeTab === 'overview' ? '/' : `/?tab=${encodeURIComponent(activeTab)}`;
+      window.history.replaceState(null, '', nextUrl);
+    } catch {
+      // Ignore history restrictions
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -189,6 +252,9 @@ export default function App() {
       });
       const data = (await res.json()) as AuthStatus;
       setAuthStatus(data);
+      if (data.maintenance) {
+        setMaintenance(data.maintenance);
+      }
 
       if (data.authenticated) {
         const sockRes = await fetch('/api/auth/socket-token', {
@@ -198,12 +264,20 @@ export default function App() {
           const sockData = (await sockRes.json()) as {
             token?: string;
             user?: AuthStatus['user'];
+            maintenance?: MaintenanceStatus;
           };
           if (sockData.token) {
             setToken(sockData.token);
           }
+          if (sockData.maintenance) {
+            setMaintenance(sockData.maintenance);
+          }
           if (sockData.user) {
-            setAuthStatus({ authenticated: true, user: sockData.user });
+            setAuthStatus({
+              authenticated: true,
+              maintenance: sockData.maintenance ?? data.maintenance,
+              user: sockData.user,
+            });
           }
         }
       }
@@ -219,6 +293,7 @@ export default function App() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       if (fbUser && token) {
+        void testFirestoreConnection();
         void syncUserFirestoreProfile(
           fbUser.uid,
           fbUser.displayName || fbUser.email?.split('@')[0] || 'MARISEL User',
@@ -282,10 +357,11 @@ export default function App() {
 
     const loadInitial = async () => {
       try {
-        const [stateRes, cmdsRes, vaultRes, alertRes] = await Promise.all([
+        const [stateRes, cmdsRes, vaultRes, waChatsRes, alertRes] = await Promise.all([
           apiFetch<{ state: BotRuntimeState; logs: ActivityLogEntry[] }>('/api/bot/state'),
           apiFetch<{ commands: CommandItem[] }>('/api/commands'),
           apiFetch<{ items: ViewOnceVaultItem[] }>('/api/vault'),
+          apiFetch<{ chats: WaChatSummary[] }>('/api/wa/chats').catch(() => ({ chats: [] })),
           fetch('/api/system/alert')
             .then((r) => (r.ok ? r.json() : { alert: null }))
             .catch(() => ({ alert: null })),
@@ -295,6 +371,7 @@ export default function App() {
         setLogs(stateRes.logs);
         setCommands(cmdsRes.commands);
         setVaultItems(vaultRes.items);
+        setWaChats(waChatsRes.chats || []);
         if (alertRes?.alert?.message) {
           setSystemAlert(alertRes.alert);
         }
@@ -314,6 +391,7 @@ export default function App() {
       auth: { token },
       transports: ['websocket', 'polling'],
     });
+    setSocketRef(socket);
 
     socket.on('bot:state', (nextState: BotRuntimeState) => {
       if (!active) return;
@@ -344,6 +422,47 @@ export default function App() {
       setVaultItems(items);
     });
 
+    socket.on('wa:event', (event: WaSocketEvent) => {
+      if (!active || !event) return;
+      if (event.type === 'chats') {
+        setWaChats(event.payload);
+      } else if (event.type === 'message') {
+        const { chat, message } = event.payload;
+        setWaChats((prev) => {
+          const rest = prev.filter((c) => c.jid !== chat.jid);
+          return [chat, ...rest].sort(
+            (a, b) => b.lastMessageTimestamp - a.lastMessageTimestamp
+          );
+        });
+        setWaMessagesByChat((prev) => {
+          const existing = prev[chat.jid] || [];
+          const idx = existing.findIndex((m) => m.id === message.id);
+          const nextList =
+            idx !== -1
+              ? existing.map((m, i) => (i === idx ? message : m))
+              : [...existing, message].slice(-150);
+          return { ...prev, [chat.jid]: nextList };
+        });
+      } else if (event.type === 'message-update') {
+        const { chatJid, messageId, patch } = event.payload;
+        setWaMessagesByChat((prev) => {
+          const existing = prev[chatJid];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [chatJid]: existing.map((m) =>
+              m.id === messageId ? { ...m, ...patch } : m
+            ),
+          };
+        });
+      } else if (event.type === 'presence') {
+        const { chatJid, presence } = event.payload;
+        setWaChats((prev) =>
+          prev.map((c) => (c.jid === chatJid ? { ...c, presence } : c))
+        );
+      }
+    });
+
     socket.on('admin:users-changed', () => {
       if (!active || !isAdmin) return;
       setAdminUsersSignal((n) => n + 1);
@@ -358,6 +477,35 @@ export default function App() {
       }
     );
 
+    socket.on('system:maintenance', (nextMaint: MaintenanceStatus) => {
+      if (!active || !nextMaint) return;
+      setMaintenance(nextMaint);
+    });
+
+    socket.on('user:plan-updated', (updatedUser: Partial<AuthUserInfo>) => {
+      if (!active || !updatedUser) return;
+      setAuthStatus((prev) =>
+        prev && prev.user
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                plan: updatedUser.plan ?? prev.user.plan,
+                trialStartedAt: updatedUser.trialStartedAt ?? prev.user.trialStartedAt,
+                trialExpiresAt:
+                  updatedUser.trialExpiresAt !== undefined
+                    ? updatedUser.trialExpiresAt
+                    : prev.user.trialExpiresAt,
+                daysRemaining: updatedUser.daysRemaining ?? prev.user.daysRemaining,
+                hoursRemaining: updatedUser.hoursRemaining ?? prev.user.hoursRemaining,
+                isTrialExpired: updatedUser.isTrialExpired ?? prev.user.isTrialExpired,
+              },
+            }
+          : prev
+      );
+      void fetchAuthStatus();
+    });
+
     socket.on('connect_error', (err) => {
       if (!active) return;
       if (err.message === 'Unauthorized') {
@@ -368,6 +516,7 @@ export default function App() {
 
     return () => {
       active = false;
+      setSocketRef(null);
       if (socket) {
         socket.disconnect();
       }
@@ -393,6 +542,8 @@ export default function App() {
     setBotState(null);
     setLogs([]);
     setVaultItems([]);
+    setWaChats([]);
+    setWaMessagesByChat({});
     setCommands([]);
     setPendingApprovalsCount(0);
     setActiveTab('overview');
@@ -710,16 +861,23 @@ export default function App() {
       <>
         {splashOverlay}
         <AuthGate
-          authStatus={authStatus}
+          authStatus={{ ...authStatus, maintenance: maintenance ?? authStatus.maintenance }}
           onAuthenticated={(newToken, signedInUser) => {
             setToken(newToken);
             setAuthStatus({
               authenticated: true,
+              maintenance: maintenance ?? authStatus.maintenance,
               user: signedInUser
                 ? {
                     userId: signedInUser.userId || signedInUser.id || '',
                     email: signedInUser.email,
                     role: signedInUser.role,
+                    plan: signedInUser.plan,
+                    trialStartedAt: signedInUser.trialStartedAt,
+                    trialExpiresAt: signedInUser.trialExpiresAt,
+                    daysRemaining: signedInUser.daysRemaining,
+                    hoursRemaining: signedInUser.hoursRemaining,
+                    isTrialExpired: signedInUser.isTrialExpired,
                   }
                 : authStatus.user,
             });
@@ -732,58 +890,150 @@ export default function App() {
     );
   }
 
+  const maintenanceActive = Boolean(maintenance?.enabled);
+  const trialExpired = !isAdmin && Boolean(authStatus.user?.isTrialExpired);
+
+  if (maintenanceActive && !isAdmin) {
+    return (
+      <div className="min-h-screen bg-[#04070E] text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-lg w-full bg-[#0A101C] border border-amber-500/35 rounded-2xl p-8 space-y-5 text-center shadow-2xl">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-400">
+            <Wrench className="w-7 h-7" />
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-mono uppercase tracking-wider text-amber-400">
+              Platform Maintenance
+            </p>
+            <h1 className="font-display text-2xl font-bold text-white">
+              Scheduled Maintenance In Progress
+            </h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              {maintenance?.message ||
+                'MARISEL-X ULTRA is undergoing scheduled maintenance. Please check back shortly.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => void fetchAuthStatus()}
+              className="h-10 px-4 rounded-xl mx-accent-btn text-xs font-semibold cursor-pointer"
+            >
+              Check Status Again
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="h-10 px-4 rounded-xl bg-[#151D2C] border border-white/[0.08] text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (trialExpired) {
+    return (
+      <div className="min-h-screen bg-[#04070E] text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-lg w-full bg-[#0A101C] border border-rose-500/35 rounded-2xl p-8 space-y-5 text-center shadow-2xl">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-rose-400">
+            <Lock className="w-7 h-7" />
+          </div>
+          <div className="space-y-2">
+            <p className="text-xs font-mono uppercase tracking-wider text-rose-400">
+              10-Day Free Trial Ended
+            </p>
+            <h1 className="font-display text-2xl font-bold text-white">
+              Upgrade to Continue Using MARISEL-X ULTRA
+            </h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Your 10-day free trial for <strong className="text-white">{authStatus.user?.email}</strong> has ended. Please contact the platform administrator to activate a Pro plan or extend your trial.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => void fetchAuthStatus()}
+              className="h-10 px-4 rounded-xl mx-accent-btn text-xs font-semibold cursor-pointer"
+            >
+              Refresh Subscription
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="h-10 px-4 rounded-xl bg-[#151D2C] border border-white/[0.08] text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const t = TRANSLATIONS[lang];
 
   type NavItem = {
     id: DashboardTab;
     label: string;
     icon: typeof LayoutDashboard;
+    color: string;
+    activeBorder: string;
   };
 
-  const NAV_GROUPS: Array<{ title: string; items: NavItem[] }> = [
+  const NAV_GROUPS: Array<{ title: string; titleColor: string; items: NavItem[] }> = [
     {
       title: 'Command Center',
+      titleColor: 'text-cyan-400/80',
       items: [
-        { id: 'overview', label: t.overview, icon: LayoutDashboard },
-        { id: 'pairing', label: t.pairing, icon: Smartphone },
-        { id: 'commands', label: t.commands, icon: Terminal },
-        { id: 'vault', label: t.vault, icon: Eye },
+        { id: 'overview', label: t.overview, icon: LayoutDashboard, color: 'text-cyan-400', activeBorder: 'border-cyan-500/40 bg-cyan-500/12' },
+        { id: 'whatsapp-web', label: t.whatsappWeb, icon: MessageSquare, color: 'text-emerald-400', activeBorder: 'border-emerald-500/40 bg-emerald-500/12' },
+        { id: 'pairing', label: t.pairing, icon: Smartphone, color: 'text-sky-400', activeBorder: 'border-sky-500/40 bg-sky-500/12' },
+        { id: 'commands', label: t.commands, icon: Terminal, color: 'text-violet-400', activeBorder: 'border-violet-500/40 bg-violet-500/12' },
+        { id: 'vault', label: t.vault, icon: Eye, color: 'text-fuchsia-400', activeBorder: 'border-fuchsia-500/40 bg-fuchsia-500/12' },
       ],
     },
     {
       title: 'AI & Studios',
+      titleColor: 'text-fuchsia-400/80',
       items: [
-        { id: 'ai-sandbox', label: t.aiSandbox, icon: Sparkles },
-        { id: 'appforge-cloud', label: t.appforgeCloud, icon: Cloud },
-        { id: 'ai-dev-copilot', label: t.aiCopilot, icon: Cpu },
-        { id: 'music-studio', label: t.musicStudio, icon: Music },
-        { id: 'movie-studio', label: t.movieStudio, icon: Film },
+        { id: 'ai-sandbox', label: t.aiSandbox, icon: Sparkles, color: 'text-amber-400', activeBorder: 'border-amber-500/40 bg-amber-500/12' },
+        { id: 'appforge-cloud', label: t.appforgeCloud, icon: Cloud, color: 'text-sky-400', activeBorder: 'border-sky-500/40 bg-sky-500/12' },
+        { id: 'ai-dev-copilot', label: t.aiCopilot, icon: Cpu, color: 'text-indigo-400', activeBorder: 'border-indigo-500/40 bg-indigo-500/12' },
+        { id: 'music-studio', label: t.musicStudio, icon: Music, color: 'text-pink-400', activeBorder: 'border-pink-500/40 bg-pink-500/12' },
+        { id: 'movie-studio', label: t.movieStudio, icon: Film, color: 'text-rose-400', activeBorder: 'border-rose-500/40 bg-rose-500/12' },
       ],
     },
     {
       title: 'Cyber & Automation',
+      titleColor: 'text-amber-400/80',
       items: [
-        { id: 'ultra-hub', label: t.ultraHub, icon: Zap },
-        { id: 'tools-studio', label: t.toolsStudio, icon: Wrench },
-        { id: 'scheduler', label: t.scheduler, icon: Calendar },
-        { id: 'integrations', label: t.integrations, icon: Webhook },
+        { id: 'ultra-hub', label: t.ultraHub, icon: Zap, color: 'text-amber-400', activeBorder: 'border-amber-500/40 bg-amber-500/12' },
+        { id: 'tools-studio', label: t.toolsStudio, icon: Wrench, color: 'text-orange-400', activeBorder: 'border-orange-500/40 bg-orange-500/12' },
+        { id: 'scheduler', label: t.scheduler, icon: Calendar, color: 'text-teal-400', activeBorder: 'border-teal-500/40 bg-teal-500/12' },
+        { id: 'integrations', label: t.integrations, icon: Webhook, color: 'text-indigo-400', activeBorder: 'border-indigo-500/40 bg-indigo-500/12' },
+        { id: 'dev-sandbox', label: 'Dev Sandbox', icon: Code2, color: 'text-cyan-400', activeBorder: 'border-cyan-500/40 bg-cyan-500/12' },
       ],
     },
     {
       title: 'Ecosystem & Venture',
+      titleColor: 'text-violet-400/80',
       items: [
-        { id: 'community-academy', label: t.communityAcademy, icon: BookOpen },
-        { id: 'business-games-api', label: t.businessGamesApi, icon: Briefcase },
+        { id: 'community-academy', label: t.communityAcademy, icon: BookOpen, color: 'text-emerald-400', activeBorder: 'border-emerald-500/40 bg-emerald-500/12' },
+        { id: 'business-games-api', label: t.businessGamesApi, icon: Briefcase, color: 'text-violet-400', activeBorder: 'border-violet-500/40 bg-violet-500/12' },
+        { id: 'terms-rules', label: 'Terms & Rules', icon: ShieldCheck, color: 'text-rose-400', activeBorder: 'border-rose-500/40 bg-rose-500/12' },
       ],
     },
     {
       title: 'System & Core',
+      titleColor: 'text-rose-400/80',
       items: [
-        { id: 'broadcast', label: t.broadcastLogs, icon: Megaphone },
-        { id: 'ai', label: t.aiEngine, icon: Bot },
-        { id: 'settings', label: t.settings, icon: Settings },
+        { id: 'broadcast', label: t.broadcastLogs, icon: Megaphone, color: 'text-orange-400', activeBorder: 'border-orange-500/40 bg-orange-500/12' },
+        { id: 'ai', label: t.aiEngine, icon: Bot, color: 'text-indigo-400', activeBorder: 'border-indigo-500/40 bg-indigo-500/12' },
+        { id: 'settings', label: t.settings, icon: Settings, color: 'text-slate-300', activeBorder: 'border-slate-400/40 bg-slate-500/12' },
         ...(isAdmin
-          ? [{ id: 'admin' as DashboardTab, label: t.adminPanel, icon: Users }]
+          ? [{ id: 'admin' as DashboardTab, label: t.adminPanel, icon: Users, color: 'text-pink-400', activeBorder: 'border-pink-500/40 bg-pink-500/12' }]
           : []),
       ],
     },
@@ -796,7 +1046,7 @@ export default function App() {
   const isConnected = botState?.status === 'connected';
   const statusColor =
     botState?.status === 'connected'
-      ? 'text-emerald-400'
+      ? 'text-cyan-400'
       : botState?.status === 'reconnecting' ||
           botState?.status === 'connecting' ||
           botState?.status === 'pairing_required'
@@ -807,25 +1057,28 @@ export default function App() {
     const idx = ACCENT_THEMES.findIndex((a) => a.id === accentTheme);
     const next = ACCENT_THEMES[(idx + 1) % ACCENT_THEMES.length];
     setAccentTheme(next.id);
-    setBannerNotice({ type: 'success', text: `Interface accent set to ${next.label}.` });
+    setBannerNotice({ type: 'success', text: `Palette switched to ${next.label}.` });
   };
 
   const renderNavGroups = (onPick?: () => void) => (
     <div className="space-y-5">
       {NAV_GROUPS.map((group) => (
         <div key={group.title} className="space-y-1">
-          <p className="px-3 text-[10px] font-mono uppercase tracking-wider text-slate-500">
+          <p className={`px-3 text-[10px] font-mono uppercase tracking-wider ${group.titleColor}`}>
             {group.title}
           </p>
           {group.items.map((item) => {
             const Icon = item.icon;
             const selected = activeTab === item.id;
+            const waUnreadTotal = waChats.reduce((acc, c) => acc + (c.unreadCount || 0), 0);
             const dynamicLabel =
-              item.id === 'commands' && botState
-                ? `${item.label} (${botState.totalCommandsCount})`
-                : item.id === 'vault' && vaultItems.length > 0
-                  ? `${item.label} (${vaultItems.length})`
-                  : item.label;
+              item.id === 'whatsapp-web' && waUnreadTotal > 0
+                ? `${item.label} (${waUnreadTotal})`
+                : item.id === 'commands' && botState
+                  ? `${item.label} (${botState.totalCommandsCount})`
+                  : item.id === 'vault' && vaultItems.length > 0
+                    ? `${item.label} (${vaultItems.length})`
+                    : item.label;
             return (
               <button
                 key={item.id}
@@ -834,15 +1087,15 @@ export default function App() {
                   setActiveTab(item.id);
                   if (onPick) onPick();
                 }}
-                className={`w-full h-10 px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`w-full h-10 px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
                   selected
-                    ? 'mx-accent-soft border text-white'
+                    ? `${item.activeBorder} border text-white`
                     : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04] border border-transparent'
                 }`}
               >
                 <Icon
                   className={`w-4 h-4 shrink-0 ${
-                    selected ? 'mx-accent-text' : 'text-slate-500'
+                    selected ? item.color : `${item.color} opacity-75`
                   }`}
                 />
                 <span className="truncate">{dynamicLabel}</span>
@@ -857,11 +1110,13 @@ export default function App() {
   return (
     <>
       {splashOverlay}
-      <div className="min-h-screen text-[#F1F5F9] flex">
+      <div className="min-h-screen text-[#F1F5F9] flex flex-col">
+        <div className="spectrum-top-strip sticky top-0 z-50" aria-hidden="true" />
+        <div className="flex flex-1">
         {/* Desktop Sidebar */}
-        <aside className="hidden md:flex md:w-[268px] md:flex-col md:fixed md:inset-y-0 bg-[#070B12]/95 backdrop-blur-xl border-r border-white/[0.07]">
+        <aside className="hidden md:flex md:w-[268px] md:flex-col md:fixed md:inset-y-0 md:top-[2px] bg-[#070B16]/95 backdrop-blur-xl border-r border-white/[0.08]">
           <div className="h-16 px-5 flex items-center gap-3 border-b border-white/[0.06] shrink-0">
-            <div className="w-8 h-8 rounded-lg overflow-hidden bg-[#151D2C] border border-white/[0.1] shrink-0 flex items-center justify-center">
+            <div className="w-8 h-8 rounded-lg overflow-hidden bg-[#151D2C] border border-indigo-400/35 shrink-0 flex items-center justify-center">
               {!emblemFailed ? (
                 <img
                   src={EMBLEM_SRC}
@@ -874,7 +1129,7 @@ export default function App() {
                 <MariselLogo className="w-8 h-8" />
               )}
             </div>
-            <span className="font-display font-semibold text-sm tracking-tight text-white truncate">
+            <span className="font-display font-bold text-sm tracking-tight spectrum-text truncate">
               MARISEL-X ULTRA
             </span>
           </div>
@@ -890,6 +1145,17 @@ export default function App() {
                 {botState ? getStatusLabel(botState.status) : 'Loading'}
               </span>
             </div>
+            {!isAdmin && authStatus.user?.plan === 'trial' && (
+              <div className="text-[11px] font-mono text-amber-300/90 flex items-center justify-between tabular-nums">
+                <span>10-Day Free Trial</span>
+                <span>{authStatus.user.daysRemaining ?? 10}d left</span>
+              </div>
+            )}
+            {!isAdmin && authStatus.user?.plan === 'pro' && (
+              <div className="text-[11px] font-mono text-fuchsia-300">
+                Pro Membership Active
+              </div>
+            )}
             <button
               type="button"
               onClick={() => void handleSignOut()}
@@ -926,7 +1192,8 @@ export default function App() {
               <nav className="flex-1 p-3 overflow-y-auto">
                 {renderNavGroups(() => setMobileMenuOpen(false))}
               </nav>
-              <div className="p-4 border-t border-white/[0.06]">
+              <div className="p-4 border-t border-white/[0.06] space-y-2">
+                <PWAInstallButton compact />
                 <button
                   type="button"
                   onClick={() => {
@@ -1053,7 +1320,27 @@ export default function App() {
 
           <OfflineIndicator />
 
-          <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1320px] w-full mx-auto space-y-6">
+          <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 pb-24 md:pb-8 max-w-[1320px] w-full mx-auto space-y-6">
+            {isAdmin && maintenanceActive && (
+              <div
+                role="status"
+                className="p-3.5 rounded-lg border border-amber-500/40 bg-amber-500/12 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3"
+              >
+                <div>
+                  <strong className="uppercase tracking-wider mr-2 font-mono text-amber-300">
+                    Maintenance Mode Active
+                  </strong>
+                  <span>Standard user access is currently paused. Admins retain full control.</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('admin')}
+                  className="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium cursor-pointer"
+                >
+                  Manage in Admin
+                </button>
+              </div>
+            )}
             {systemAlert && (
               <div
                 role="alert"
@@ -1117,12 +1404,53 @@ export default function App() {
                     isAdmin={isAdmin}
                     pendingApprovalsCount={pendingApprovalsCount}
                     userEmail={authStatus.user?.email}
+                    userPlan={authStatus.user?.plan}
+                    daysRemaining={authStatus.user?.daysRemaining}
+                    trialExpiresAt={authStatus.user?.trialExpiresAt}
                     slogan={t.slogan}
                     onConnect={handleConnect}
                     onDisconnect={handleDisconnect}
                     onUpdateConfig={handleUpdateConfig}
                     onNavigate={setActiveTab}
                     onRunCommand={handleRunCommand}
+                    onTestSelfChat={() =>
+                      apiFetch<{
+                        ok: boolean;
+                        selfJid: string;
+                        latencyMs: number;
+                        batteryLevel: number | null;
+                        phonePlugged: boolean | null;
+                      }>('/api/bot/test-self', { method: 'POST' })
+                    }
+                  />
+                )}
+
+                {activeTab === 'whatsapp-web' && (
+                  <WhatsAppWebTab
+                    state={botState}
+                    chats={waChats}
+                    messagesByChat={waMessagesByChat}
+                    apiFetch={apiFetch}
+                    onOpenPairing={() => setActiveTab('pairing')}
+                    onChatsSynced={(nextChats) => setWaChats(nextChats)}
+                    onMessagesLoaded={(chatJid, msgs) => {
+                      setWaMessagesByChat((prev) => ({ ...prev, [chatJid]: msgs }));
+                      setWaChats((prev) =>
+                        prev.map((c) =>
+                          c.jid === chatJid ? { ...c, unreadCount: 0 } : c
+                        )
+                      );
+                    }}
+                    onMessageOptimistic={(chatJid, msg) => {
+                      setWaMessagesByChat((prev) => {
+                        const existing = prev[chatJid] || [];
+                        if (existing.some((m) => m.id === msg.id)) return prev;
+                        return { ...prev, [chatJid]: [...existing, msg] };
+                      });
+                    }}
+                    onEmitPresence={(chatJid, presence) => {
+                      socketRef?.emit('wa:presence', { chatJid, presence });
+                    }}
                   />
                 )}
 
@@ -1134,6 +1462,7 @@ export default function App() {
                     onRequestPairingCode={handleRequestPairingCode}
                     onConnect={handleConnect}
                     onDisconnect={handleDisconnect}
+                    onOpenWhatsAppWeb={() => setActiveTab('whatsapp-web')}
                     apiFetch={apiFetch}
                   />
                 )}
@@ -1175,6 +1504,7 @@ export default function App() {
                   <BroadcastLogsTab
                     state={botState}
                     logs={logs}
+                    isAdmin={isAdmin}
                     onBroadcast={handleBroadcast}
                     onClearLogs={handleClearLogs}
                   />
@@ -1225,10 +1555,104 @@ export default function App() {
                 {activeTab === 'business-games-api' && (
                   <BusinessGameApiTab apiFetch={apiFetch} />
                 )}
+
+                {activeTab === 'dev-sandbox' && <WebDevSandboxTab />}
+
+                {activeTab === 'terms-rules' && <TermsRulesTab />}
               </>
             )}
+
+            {/* Platform Footer */}
+            <footer className="pt-8 pb-4 border-t border-white/[0.08] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-400">
+              <div className="flex flex-wrap items-center gap-2 font-mono">
+                <span className="font-semibold spectrum-text">MARISEL-X ULTRA</span>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span>Multi-Device Companion & AI Cloud Platform</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-4">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('terms-rules')}
+                  className="hover:text-cyan-300 transition-colors cursor-pointer"
+                >
+                  Rules & Warnings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('commands')}
+                  className="hover:text-violet-300 transition-colors cursor-pointer"
+                >
+                  Commands
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dev-sandbox')}
+                  className="hover:text-amber-300 transition-colors cursor-pointer"
+                >
+                  Dev Sandbox
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('pairing')}
+                  className="hover:text-pink-300 transition-colors cursor-pointer"
+                >
+                  Pair Phone
+                </button>
+              </div>
+            </footer>
           </main>
         </div>
+        </div>
+
+        {/* Native Mobile Bottom App Dock */}
+        <nav
+          aria-label="Mobile app navigation"
+          className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-[#070B16]/95 backdrop-blur-xl border-t border-white/[0.1] px-2 pt-1.5 pb-[max(0.45rem,env(safe-area-inset-bottom))]"
+        >
+          <div className="grid grid-cols-5 gap-1">
+            {[
+              { id: 'overview' as DashboardTab, label: 'Home', icon: LayoutDashboard, color: 'text-cyan-400' },
+              { id: 'whatsapp-web' as DashboardTab, label: 'Chats', icon: MessageSquare, color: 'text-emerald-400', badge: waChats.reduce((a, c) => a + (c.unreadCount || 0), 0) },
+              { id: 'ai-sandbox' as DashboardTab, label: 'AI', icon: Sparkles, color: 'text-amber-400' },
+              { id: 'music-studio' as DashboardTab, label: 'Music', icon: Music, color: 'text-pink-400' },
+            ].map((dock) => {
+              const Icon = dock.icon;
+              const isSelected = activeTab === dock.id;
+              return (
+                <button
+                  key={dock.id}
+                  type="button"
+                  onClick={() => setActiveTab(dock.id)}
+                  className={`relative flex flex-col items-center justify-center py-1.5 rounded-xl transition-colors cursor-pointer ${
+                    isSelected ? 'bg-white/[0.08]' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <div className="relative">
+                    <Icon className={`w-5 h-5 ${isSelected ? dock.color : 'text-slate-400'}`} />
+                    {dock.badge && dock.badge > 0 ? (
+                      <span className="absolute -top-1 -right-2 min-w-[15px] h-[15px] px-1 rounded-full bg-emerald-500 text-[9px] font-mono font-bold text-slate-950 flex items-center justify-center">
+                        {dock.badge > 99 ? '99+' : dock.badge}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span className={`text-[10px] mt-0.5 font-medium ${isSelected ? 'text-white' : 'text-slate-400'}`}>
+                    {dock.label}
+                  </span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="flex flex-col items-center justify-center py-1.5 rounded-xl text-slate-400 hover:text-white transition-colors cursor-pointer"
+            >
+              <LayoutGrid className="w-5 h-5 text-violet-400" />
+              <span className="text-[10px] mt-0.5 font-medium">Apps</span>
+            </button>
+          </div>
+        </nav>
+
         <GlobalSearchModal
           isOpen={searchModalOpen}
           onClose={() => setSearchModalOpen(false)}

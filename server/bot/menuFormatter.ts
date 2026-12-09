@@ -264,14 +264,17 @@ function buildUltraMenu(params: MenuParams): string {
   const footerLines = [
     ``,
     `┏━━『 *MASTER QUICK GUIDE* 』`,
-    `┃ • View-Once Recovery : Reply \`${p}vv\` or \`${p}vv2\``,
-    `┃ • Full Track & Audio : \`${p}play <song title>\``,
-    `┃ • Gemini AI Engine   : \`${p}ai <prompt>\``,
-    `┃ • Change Menu Style  : \`${p}menustyle <ultra|matrix|minimal|aesthetic>\``,
-    `┃ • Category Browser   : \`${p}menu <category> [page]\``,
-    `┃ • Search ${commands.length}+ Cmds : \`${p}searchcmd <keyword>\``,
+    `┃ • Interactive Buttons : \`${p}buttons\` · Quick Action Deck`,
+    `┃ • Phone & Battery     : \`${p}phone\` · Live device telemetry`,
+    `┃ • View-Once Recovery  : Reply \`${p}vv\` or \`${p}vv2\``,
+    `┃ • Full Track & Audio  : \`${p}play <song title>\``,
+    `┃ • Gemini AI Engine    : \`${p}ai <prompt>\``,
+    `┃ • Rules & Warnings    : \`${p}rules\` · Terms & Anti-Ban guide`,
+    `┃ • Change Menu Style   : \`${p}menustyle <ultra|matrix|minimal|aesthetic>\``,
+    `┃ • Category Browser    : \`${p}menu <category> [page]\``,
+    `┃ • Search ${commands.length}+ Cmds  : \`${p}searchcmd <keyword>\``,
     `┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━`,
-    `_🔥 ${config.botName} · Powered by MARISEL DEV_`,
+    `_🌈 ${config.botName} · Powered by MARISEL DEV_`,
   ];
 
   const separator = includeReadMore ? `${WHATSAPP_READ_MORE}\n` : '\n\n';

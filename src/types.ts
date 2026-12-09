@@ -52,6 +52,11 @@ export interface BotConfig {
   autoStatusView: boolean;
   antiLinkEnabled: boolean;
   autoApproveMembers: boolean;
+  antiBugShield: boolean;
+  autoBlockBugSenders: boolean;
+  antiBanProtection: boolean;
+  humanizedDelays: boolean;
+  safePacingDelayMs: number;
 }
 
 export interface BotStats {
@@ -61,6 +66,8 @@ export interface BotStats {
   aiReplies: number;
   viewOnceRecovered: number;
   deletedRecovered: number;
+  crashPayloadsBlocked: number;
+  antiBanDelaysApplied: number;
   commandUsageByName: Record<string, number>;
 }
 
@@ -96,10 +103,14 @@ export interface BotRuntimeState {
   reconnectAttempt: number;
   lastLatencyMs: number | null;
   knownChatsCount: number;
+  pairedSelfChatsCount?: number;
   activeAiContextsCount: number;
   totalCommandsCount: number;
   vaultCount: number;
   geminiConfigured: boolean;
+  batteryLevel?: number | null;
+  phonePlugged?: boolean | null;
+  devicePlatform?: string | null;
   config: BotConfig;
   stats: BotStats;
 }
@@ -143,17 +154,36 @@ export interface CommandMediaAttachment {
 }
 
 
+export type SubscriptionPlan = 'trial' | 'pro' | 'unlimited';
+
+export interface MaintenanceStatus {
+  enabled: boolean;
+  message: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface AuthUserInfo {
+  userId: string;
+  email: string;
+  role: 'admin' | 'user';
+  plan?: SubscriptionPlan;
+  trialStartedAt?: string;
+  trialExpiresAt?: string | null;
+  daysRemaining?: number;
+  hoursRemaining?: number;
+  isTrialExpired?: boolean;
+}
+
 export interface AuthStatus {
   authenticated: boolean;
-  user: {
-    userId: string;
-    email: string;
-    role: 'admin' | 'user';
-  } | null;
+  maintenance?: MaintenanceStatus;
+  user: AuthUserInfo | null;
 }
 
 export type DashboardTab =
   | 'overview'
+  | 'whatsapp-web'
   | 'appforge-cloud'
   | 'community-academy'
   | 'business-games-api'
@@ -171,4 +201,73 @@ export type DashboardTab =
   | 'broadcast'
   | 'settings'
   | 'admin'
-  | 'ai-dev-copilot';
+  | 'ai-dev-copilot'
+  | 'dev-sandbox'
+  | 'terms-rules';
+
+export interface WaChatSummary {
+  jid: string;
+  name: string;
+  phone: string;
+  isGroup: boolean;
+  unreadCount: number;
+  lastMessageText: string;
+  lastMessageTimestamp: number;
+  lastMessageFromMe: boolean;
+  presence?: 'composing' | 'recording' | 'available' | 'unavailable';
+  participantCount?: number;
+}
+
+export interface WaChatMessage {
+  id: string;
+  chatJid: string;
+  fromMe: boolean;
+  senderJid: string;
+  senderPhone: string;
+  senderName: string;
+  timestamp: number;
+  text: string;
+  messageType:
+    | 'text'
+    | 'image'
+    | 'video'
+    | 'audio'
+    | 'ptt'
+    | 'document'
+    | 'sticker'
+    | 'location'
+    | 'contact'
+    | 'system';
+  mimetype?: string;
+  fileName?: string;
+  caption?: string;
+  hasMedia: boolean;
+  quoted?: {
+    id?: string;
+    senderName?: string;
+    text?: string;
+  };
+  reactions: Array<{ emoji: string; senderJid: string; fromMe: boolean }>;
+  status?: 'pending' | 'sent' | 'delivered' | 'read';
+  isViewOnce?: boolean;
+  deleted?: boolean;
+}
+
+export type WaSocketEvent =
+  | { type: 'chats'; payload: WaChatSummary[] }
+  | { type: 'message'; payload: { chat: WaChatSummary; message: WaChatMessage } }
+  | {
+      type: 'message-update';
+      payload: {
+        chatJid: string;
+        messageId: string;
+        patch: Partial<WaChatMessage>;
+      };
+    }
+  | {
+      type: 'presence';
+      payload: {
+        chatJid: string;
+        presence: 'composing' | 'recording' | 'available' | 'unavailable';
+      };
+    };

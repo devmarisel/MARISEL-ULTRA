@@ -24,6 +24,9 @@ import {
   BookOpen,
   Briefcase,
   Cpu,
+  MessageSquare,
+  Code2,
+  ShieldCheck,
 } from 'lucide-react';
 import type {
   CommandItem,
@@ -49,6 +52,7 @@ const WORKSPACES: Array<{
   icon: typeof LayoutDashboard;
 }> = [
   { id: 'overview', label: 'Overview & Telemetry', keywords: 'home dashboard stats overview', icon: LayoutDashboard },
+  { id: 'whatsapp-web', label: 'WhatsApp Web Client', keywords: 'whatsapp web chats messages groups reply voice note', icon: MessageSquare },
   { id: 'appforge-cloud', label: 'AppForge & Cloud Storage', keywords: 'appforge ai website builder html playground cloud storage upload files', icon: Cloud },
   { id: 'community-academy', label: 'Community, Academy & Marketplace', keywords: 'academy courses quiz certificate community posts marketplace templates', icon: BookOpen },
   { id: 'business-games-api', label: 'Business Suite, GameZone & APIs', keywords: 'invoice expenses tasks snake reflex gamezone leaderboard api key developer v1', icon: Briefcase },
@@ -65,8 +69,10 @@ const WORKSPACES: Array<{
   { id: 'integrations', label: 'Webhooks & Integrations', keywords: 'webhooks integrations endpoints', icon: Webhook },
   { id: 'ai', label: 'AI Engine Settings', keywords: 'gemini model personality', icon: Bot },
   { id: 'broadcast', label: 'Broadcast & Logs', keywords: 'logs console broadcast', icon: Megaphone },
-  { id: 'settings', label: 'Marisel ID & Settings', keywords: 'config prefix owner security account', icon: Settings },
-  { id: 'admin', label: 'Admin Panel', keywords: 'users firewall bans telemetry audit', icon: Users },
+  { id: 'dev-sandbox', label: 'Web Dev & Preview Lab', keywords: 'html css js live preview code editor sandbox', icon: Code2 },
+  { id: 'terms-rules', label: 'Rules, Warnings & Terms', keywords: 'rules warnings terms conditions safety compliance', icon: ShieldCheck },
+  { id: 'settings', label: 'Marisel ID & Settings', keywords: 'config prefix owner security account trial backup', icon: Settings },
+  { id: 'admin', label: 'Admin Panel', keywords: 'users firewall bans telemetry audit maintenance trial', icon: Users },
 ];
 
 export function GlobalSearchModal({

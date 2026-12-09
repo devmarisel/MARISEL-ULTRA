@@ -15,6 +15,7 @@ import {
   ExternalLink,
   Flame,
   Globe,
+  MessageSquare,
   Sliders,
 } from 'lucide-react';
 import { formatPhoneDisplay, getStatusLabel } from '../lib/format';
@@ -27,6 +28,7 @@ interface PairingTabProps {
   onRequestPairingCode: (phoneNumber: string) => Promise<string>;
   onConnect: () => Promise<void>;
   onDisconnect: (clearSession: boolean) => Promise<void>;
+  onOpenWhatsAppWeb?: () => void;
   apiFetch?: <T>(url: string, init?: RequestInit) => Promise<T>;
 }
 
@@ -49,6 +51,7 @@ export function PairingTab({
   onRequestPairingCode,
   onConnect,
   onDisconnect,
+  onOpenWhatsAppWeb,
   apiFetch,
 }: PairingTabProps) {
   const [pairingMode, setPairingMode] = useState<'code' | 'qr'>('code');
@@ -255,12 +258,22 @@ export function PairingTab({
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                {onOpenWhatsAppWeb && (
+                  <button
+                    type="button"
+                    onClick={onOpenWhatsAppWeb}
+                    className="h-10 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer shadow-lg shadow-emerald-900/30 whitespace-nowrap"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>Open WhatsApp Web</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={actionBusy}
                   onClick={() => void onDisconnect(true)}
-                  className="h-10 px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer"
+                  className="h-10 px-4 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-200 text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer whitespace-nowrap"
                 >
                   <Trash2 className="w-4 h-4" />
                   <span>Logout & Re-Pair Different Phone</span>

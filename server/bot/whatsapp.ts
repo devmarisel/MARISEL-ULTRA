@@ -2,10 +2,11 @@ import { Boom } from '@hapi/boom';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
   makeCacheableSignalKeyStore,
   proto,
-  useMultiFileAuthState,
   type AnyMessageContent,
   type CacheStore,
   type WAMessage,
@@ -14,16 +15,27 @@ import makeWASocket, {
 import crypto from 'crypto';
 import fs from 'fs';
 import NodeCache from 'node-cache';
+import os from 'os';
 import path from 'path';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { geminiService } from '../ai/gemini.ts';
+import { userManager } from '../auth/userManager.ts';
 import {
   DEFAULT_TENANT_ID,
+  flushAllConfigWrites,
   getConfigStore,
+  hydrateAllConfigStoresFromDb,
   sanitizeTenantId,
   type ConfigStore,
 } from '../config/store.ts';
+import {
+  clearPersistentAuthState,
+  flushAllAuthWrites,
+  hasRegisteredSessionCached,
+  hydrateAuthCacheFromDb,
+  usePersistentAuthState,
+} from './authStore.ts';
 import type {
   ActivityLogEntry,
   BotConnectionStatus,
@@ -34,7 +46,11 @@ import type {
   ViewOnceVaultItem,
 } from '../types.ts';
 import { antiSpamGuard } from './antiSpam.ts';
-import { commandRegistry, type CommandContext } from './commandRegistry.ts';
+import {
+  commandRegistry,
+  type CommandContext,
+  type InteractiveButtonPayload,
+} from './commandRegistry.ts';
 import { registerAiCommands } from './commands/ai.ts';
 import { registerConverterCommands } from './commands/converters.ts';
 import { registerDeveloperCommands } from './commands/developer.ts';
@@ -56,6 +72,12 @@ import { registerCyberSecurityCommands } from './commands/cyberSecurity.ts';
 import { registerUltraPackA } from './commands/ultraPackA.ts';
 import { registerUltraPackB } from './commands/ultraPackB.ts';
 import { registerUltraPackC } from './commands/ultraPackC.ts';
+import { registerUltraPackD } from './commands/ultraPackD.ts';
+import { registerUltraPackE } from './commands/ultraPackE.ts';
+import { registerUltraPackF } from './commands/ultraPackF.ts';
+import { registerUltraPackG } from './commands/ultraPackG.ts';
+import { inspectMessageForCrashPayload } from './antiCrash.ts';
+import { enrichTextWithContextualEmojis } from './emojiFormatter.ts';
 
 const LEGACY_AUTH_DIR = path.resolve(process.cwd(), 'auth_info_baileys');
 const AUTH_SESSIONS_ROOT = path.resolve(process.cwd(), 'auth_sessions');
@@ -73,6 +95,26 @@ function toBaileysCacheStore(cache: NodeCache): CacheStore {
   };
 }
 
+let cachedBaileysVersion: [number, number, number] | undefined;
+let cachedBaileysVersionAt = 0;
+
+async function getCachedBaileysVersion(): Promise<[number, number, number] | undefined> {
+  if (cachedBaileysVersion && Date.now() - cachedBaileysVersionAt < 6 * 60 * 60 * 1000) {
+    return cachedBaileysVersion;
+  }
+  try {
+    const latest = await Promise.race([
+      fetchLatestBaileysVersion(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Version lookup timeout')), 3500)),
+    ]);
+    cachedBaileysVersion = latest.version;
+    cachedBaileysVersionAt = Date.now();
+    return cachedBaileysVersion;
+  } catch {
+    return cachedBaileysVersion;
+  }
+}
+
 registerGeneralCommands();
 registerViewOnceCommands();
 registerMusicCommands();
@@ -88,6 +130,10 @@ registerCyberSecurityCommands();
 registerUltraPackA();
 registerUltraPackB();
 registerUltraPackC();
+registerUltraPackD();
+registerUltraPackE();
+registerUltraPackF();
+registerUltraPackG();
 
 function extractDigitsFromJid(jid: string | undefined | null): string {
   if (!jid) return '';
@@ -170,13 +216,146 @@ function extractMessageText(msg: WAMessage): string {
   if (content.imageMessage?.caption) return content.imageMessage.caption;
   if (content.videoMessage?.caption) return content.videoMessage.caption;
   if (content.documentMessage?.caption) return content.documentMessage.caption;
+  if (content.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
+    try {
+      const parsed = JSON.parse(
+        content.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson
+      ) as { id?: string; display_text?: string };
+      if (parsed?.id) return parsed.id;
+      if (parsed?.display_text) return parsed.display_text;
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  if (content.interactiveResponseMessage?.body?.text) {
+    return content.interactiveResponseMessage.body.text;
+  }
+  if (content.buttonsResponseMessage?.selectedButtonId) {
+    return content.buttonsResponseMessage.selectedButtonId;
+  }
   if (content.buttonsResponseMessage?.selectedDisplayText) {
     return content.buttonsResponseMessage.selectedDisplayText;
+  }
+  if (content.templateButtonReplyMessage?.selectedId) {
+    return content.templateButtonReplyMessage.selectedId;
+  }
+  if (content.templateButtonReplyMessage?.selectedDisplayText) {
+    return content.templateButtonReplyMessage.selectedDisplayText;
+  }
+  if (content.listResponseMessage?.singleSelectReply?.selectedRowId) {
+    return content.listResponseMessage.singleSelectReply.selectedRowId;
   }
   if (content.listResponseMessage?.title) {
     return content.listResponseMessage.title;
   }
   return '';
+}
+
+export interface WaChatSummary {
+  jid: string;
+  name: string;
+  phone: string;
+  isGroup: boolean;
+  unreadCount: number;
+  lastMessageText: string;
+  lastMessageTimestamp: number;
+  lastMessageFromMe: boolean;
+  presence?: 'composing' | 'recording' | 'available' | 'unavailable';
+  participantCount?: number;
+}
+
+export interface WaChatMessage {
+  id: string;
+  chatJid: string;
+  fromMe: boolean;
+  senderJid: string;
+  senderPhone: string;
+  senderName: string;
+  timestamp: number;
+  text: string;
+  messageType:
+    | 'text'
+    | 'image'
+    | 'video'
+    | 'audio'
+    | 'ptt'
+    | 'document'
+    | 'sticker'
+    | 'location'
+    | 'contact'
+    | 'system';
+  mimetype?: string;
+  fileName?: string;
+  caption?: string;
+  hasMedia: boolean;
+  quoted?: {
+    id?: string;
+    senderName?: string;
+    text?: string;
+  };
+  reactions: Array<{ emoji: string; senderJid: string; fromMe: boolean }>;
+  status?: 'pending' | 'sent' | 'delivered' | 'read';
+  isViewOnce?: boolean;
+  deleted?: boolean;
+}
+
+export type WaSocketEvent =
+  | { type: 'chats'; payload: WaChatSummary[] }
+  | { type: 'message'; payload: { chat: WaChatSummary; message: WaChatMessage } }
+  | {
+      type: 'message-update';
+      payload: {
+        chatJid: string;
+        messageId: string;
+        patch: Partial<WaChatMessage>;
+      };
+    }
+  | {
+      type: 'presence';
+      payload: {
+        chatJid: string;
+        presence: 'composing' | 'recording' | 'available' | 'unavailable';
+      };
+    };
+
+function normalizeTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
+  }
+  if (raw && typeof raw === 'object' && 'toNumber' in raw && typeof (raw as any).toNumber === 'function') {
+    const n = (raw as any).toNumber();
+    return n > 1e12 ? n : n * 1000;
+  }
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const n = Number(raw);
+    return n > 1e12 ? n : n * 1000;
+  }
+  return Date.now();
+}
+
+function summarizeMessageForPreview(msg: WaChatMessage): string {
+  if (msg.deleted) return 'This message was deleted';
+  if (msg.text) return msg.text;
+  switch (msg.messageType) {
+    case 'image':
+      return '📷 Photo';
+    case 'video':
+      return '🎬 Video';
+    case 'ptt':
+      return '🎤 Voice message';
+    case 'audio':
+      return '🎵 Audio';
+    case 'document':
+      return `📄 ${msg.fileName || 'Document'}`;
+    case 'sticker':
+      return '💟 Sticker';
+    case 'location':
+      return '📍 Location';
+    case 'contact':
+      return '👤 Contact card';
+    default:
+      return 'Message';
+  }
 }
 
 export class WhatsAppBotManager {
@@ -237,12 +416,29 @@ export class WhatsAppBotManager {
   private stateListeners = new Set<(state: BotRuntimeState) => void>();
   private logListeners = new Set<(entry: ActivityLogEntry) => void>();
   private vaultListeners = new Set<(items: ViewOnceVaultItem[]) => void>();
+  private waListeners = new Set<(event: WaSocketEvent) => void>();
+  private waContacts = new Map<string, string>();
+  private waChats = new Map<string, WaChatSummary>();
+  private waMessages = new Map<string, WaChatMessage[]>();
+  private waAvatars = new Map<string, { url: string | null; fetchedAt: number }>();
+  private waMediaDecryptedCache = new Map<
+    string,
+    { buffer: Buffer; mimetype: string; fileName?: string }
+  >();
+  private lastSentTimestampByJid = new Map<string, number>();
+  private batteryLevel: number | null = null;
+  private phonePlugged: boolean | null = null;
+  private devicePlatform: string | null = null;
+  private pendingButtonShortcuts = new Map<string, Map<string, string>>();
+  private shuttingDown = false;
   private autoReactConfig: { enabled: boolean; emojis: string[]; keyword: string } = {
     enabled: false,
     emojis: ['🔥', '⚡', '❤️', '😂', '🚀'],
     keyword: '',
   };
   private autoApproveInterval: NodeJS.Timeout | null = null;
+  private stateEmitTimer: ReturnType<typeof setTimeout> | null = null;
+  private waChatsEmitTimer: ReturnType<typeof setTimeout> | null = null;
 
   private stopAutoApproveWatcher() {
     if (this.autoApproveInterval) {
@@ -326,6 +522,29 @@ export class WhatsAppBotManager {
     return () => this.vaultListeners.delete(listener);
   }
 
+  onWaEvent(listener: (event: WaSocketEvent) => void): () => void {
+    this.waListeners.add(listener);
+    return () => this.waListeners.delete(listener);
+  }
+
+  private emitWaEvent(event: WaSocketEvent): void {
+    for (const listener of this.waListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore socket listener errors
+      }
+    }
+  }
+
+  private scheduleWaChatsEmit(delayMs = 200): void {
+    if (this.waChatsEmitTimer) return;
+    this.waChatsEmitTimer = setTimeout(() => {
+      this.waChatsEmitTimer = null;
+      this.emitWaEvent({ type: 'chats', payload: this.getWaChats() });
+    }, delayMs);
+  }
+
   getAutoReactConfig() {
     return { ...this.autoReactConfig };
   }
@@ -398,6 +617,10 @@ export class WhatsAppBotManager {
   }
 
   emitState(): void {
+    if (this.stateEmitTimer) {
+      clearTimeout(this.stateEmitTimer);
+      this.stateEmitTimer = null;
+    }
     const snapshot = this.getState();
     for (const listener of this.stateListeners) {
       try {
@@ -406,6 +629,14 @@ export class WhatsAppBotManager {
         // Ignore socket listener errors
       }
     }
+  }
+
+  scheduleStateEmit(delayMs = 150): void {
+    if (this.stateEmitTimer) return;
+    this.stateEmitTimer = setTimeout(() => {
+      this.stateEmitTimer = null;
+      this.emitState();
+    }, delayMs);
   }
 
   addLog(
@@ -445,25 +676,15 @@ export class WhatsAppBotManager {
   }
 
   hasRegisteredSession(): boolean {
-    try {
-      const credsPath = path.join(this.authDir, 'creds.json');
-      if (!fs.existsSync(credsPath)) return false;
-      const raw = fs.readFileSync(credsPath, 'utf8');
-      const creds = JSON.parse(raw) as { registered?: boolean; me?: { id?: string } };
-      return Boolean(creds.registered === true && creds.me?.id);
-    } catch {
-      return false;
-    }
+    return hasRegisteredSessionCached(this.userId, this.authDir);
   }
 
-  private clearAuthDirectory(): void {
+  private async clearAuthDirectory(): Promise<void> {
     try {
-      if (fs.existsSync(this.authDir)) {
-        fs.rmSync(this.authDir, { recursive: true, force: true });
-      }
+      await clearPersistentAuthState(this.userId, this.authDir);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.addLog('error', 'error', `Failed to clear session folder: ${msg}`);
+      this.addLog('error', 'error', `Failed to clear session store: ${msg}`);
     }
   }
 
@@ -486,13 +707,113 @@ export class WhatsAppBotManager {
       reconnectAttempt: this.reconnectAttempt,
       lastLatencyMs: this.lastLatencyMs,
       knownChatsCount: this.store.getKnownChats().length,
+      pairedSelfChatsCount: getAllPairedSelfChatTargets().length,
       activeAiContextsCount: geminiService.getActiveContextCount(),
       totalCommandsCount: commandRegistry.count(),
       vaultCount: this.store.getVaultItems().length,
       geminiConfigured: geminiService.isConfigured(),
+      batteryLevel: this.batteryLevel,
+      phonePlugged: this.phonePlugged,
+      devicePlatform: this.devicePlatform,
       config: this.store.getConfig(),
       stats: this.store.getStats(),
     };
+  }
+
+  isConnected(): boolean {
+    return this.status === 'connected';
+  }
+
+  getSelfChatJid(): string | null {
+    const selfDigits =
+      this.botPhone ||
+      extractDigitsFromJid(this.sock?.user?.id) ||
+      extractDigitsFromJid(this.botJid) ||
+      this.store.getConfig().ownerNumber;
+    return selfDigits ? `${selfDigits}@s.whatsapp.net` : null;
+  }
+
+  async sendSelfChatAnnouncement(formattedText: string): Promise<boolean> {
+    if (!this.sock || this.status !== 'connected') {
+      return false;
+    }
+    const selfJid = this.getSelfChatJid();
+    if (!selfJid) return false;
+    await this.sendSafeMessage(this.sock, selfJid, { text: formattedText });
+    return true;
+  }
+
+  async sendSelfTestPing(): Promise<{
+    ok: boolean;
+    selfJid: string;
+    latencyMs: number;
+    batteryLevel: number | null;
+    phonePlugged: boolean | null;
+  }> {
+    if (!this.sock || this.status !== 'connected') {
+      throw new Error('WhatsApp must be connected to send a self-chat diagnostic ping.');
+    }
+    const selfJid = this.getSelfChatJid();
+    if (!selfJid) {
+      throw new Error('Paired Message-Yourself JID is not ready yet.');
+    }
+    const started = Date.now();
+    const batterySummary =
+      this.batteryLevel !== null
+        ? `${this.batteryLevel}% (${this.phonePlugged ? 'Charging' : 'Battery'})`
+        : 'Pending phone sync';
+    const text = [
+      `📡 *${this.store.getConfig().botName} Self-Diagnostic Ping*`,
+      `• Connection: Active Multi-Device`,
+      `• Battery Telemetry: ${batterySummary}`,
+      `• Platform: ${this.devicePlatform || os.platform()}`,
+      `• Commands Ready: ${commandRegistry.count()}`,
+      `• Timestamp: ${new Date().toISOString()}`,
+    ].join('\n');
+    await this.sendSafeMessage(this.sock, selfJid, { text });
+    const latencyMs = Math.max(1, Date.now() - started);
+    this.lastLatencyMs = latencyMs;
+    this.addLog(
+      'system',
+      'success',
+      `Self-chat diagnostic ping delivered to ${selfJid} (${latencyMs}ms)`
+    );
+    this.emitState();
+    return {
+      ok: true,
+      selfJid,
+      latencyMs,
+      batteryLevel: this.batteryLevel,
+      phonePlugged: this.phonePlugged,
+    };
+  }
+
+  private applyBatteryNode(json: any): void {
+    try {
+      const attrs =
+        json?.content?.[0]?.attrs ||
+        (Array.isArray(json?.content)
+          ? json.content.find((c: any) => c?.tag === 'battery')?.attrs
+          : undefined) ||
+        json?.attrs;
+      if (!attrs) return;
+      const rawVal = attrs.value ?? attrs.battery;
+      if (rawVal === undefined || rawVal === null) return;
+      const val = Number(rawVal);
+      if (Number.isFinite(val) && val >= 0 && val <= 100) {
+        this.batteryLevel = Math.round(val);
+        if (attrs.plugged !== undefined || attrs.live !== undefined) {
+          this.phonePlugged =
+            attrs.plugged === 'true' ||
+            attrs.plugged === true ||
+            attrs.live === 'true' ||
+            attrs.live === true;
+        }
+        this.emitState();
+      }
+    } catch {
+      // Ignore malformed battery stanza
+    }
   }
 
   async initializeOnBoot(): Promise<void> {
@@ -534,12 +855,25 @@ export class WhatsAppBotManager {
         current.ev.removeAllListeners('messages.upsert');
         current.ev.removeAllListeners('messaging-history.set');
         current.ev.removeAllListeners('messages.update');
+        current.ev.removeAllListeners('chats.upsert');
+        current.ev.removeAllListeners('chats.update');
+        current.ev.removeAllListeners('contacts.upsert');
+        current.ev.removeAllListeners('contacts.update');
+        current.ev.removeAllListeners('presence.update');
         current.ev.removeAllListeners('group-participants.update');
         await current.end(endError);
       } catch {
         // Ignore teardown error
       }
     }
+  }
+
+  async prepareShutdown(): Promise<void> {
+    this.shuttingDown = true;
+    this.manualDisconnect = true;
+    this.clearReconnectTimer();
+    await this.credsSaveChain.catch(() => {});
+    await this.teardownSocket(undefined);
   }
 
   async connect(options?: { forPairing?: boolean }): Promise<WASocket> {
@@ -565,17 +899,9 @@ export class WhatsAppBotManager {
       }
 
       await this.credsSaveChain.catch(() => {});
-      const { state, saveCreds } = await useMultiFileAuthState(this.authDir);
-      const isRegistered = Boolean(state.creds.registered && state.creds.me?.id);
-      const usePairingBrowser = Boolean(options?.forPairing) || !isRegistered;
+      const { state, saveCreds } = await usePersistentAuthState(this.userId, this.authDir);
 
-      let version: [number, number, number] | undefined;
-      try {
-        const latest = await fetchLatestBaileysVersion();
-        version = latest.version;
-      } catch {
-        version = undefined;
-      }
+      const version = await getCachedBaileysVersion();
 
       await this.teardownSocket(undefined);
       this.isConnecting = true;
@@ -587,10 +913,8 @@ export class WhatsAppBotManager {
           keys: makeCacheableSignalKeyStore(state.keys, silentLogger),
         },
         logger: silentLogger,
-        // Use desktop Chrome during pairing handshake; keep Android Chrome strictly for registered bot socket (fixes late-2026 view-once)
-        browser: usePairingBrowser
-          ? Browsers.ubuntu('Chrome')
-          : Browsers.android('Chrome'),
+        // Keep identical browser identity across pairing and all update reconnects so WhatsApp never invalidates the session
+        browser: Browsers.ubuntu('Chrome'),
         markOnlineOnConnect: true,
         syncFullHistory: false,
         generateHighQualityLinkPreview: false,
@@ -656,6 +980,9 @@ export class WhatsAppBotManager {
           const me = sock.user;
           this.botJid = me?.id || null;
           this.botPhone = extractDigitsFromJid(me?.id) || null;
+          this.devicePlatform =
+            (sock.authState?.creds as { platform?: string } | undefined)?.platform ||
+            os.platform();
           const cfg = this.store.getConfig();
           this.botPushName = me?.name || cfg.botName;
           if (this.botPhone && (!cfg.ownerNumber || this.userId !== DEFAULT_TENANT_ID)) {
@@ -670,7 +997,9 @@ export class WhatsAppBotManager {
             `Connected to WhatsApp Multi-Device (${this.botPhone ? `+${this.botPhone}` : 'Active Session'})`
           );
           this.startAutoApproveWatcher();
+          this.syncParticipatingGroupsForWeb(sock);
           this.emitState();
+          this.scheduleWaChatsEmit(100);
         }
 
         if (connection === 'close') {
@@ -684,10 +1013,12 @@ export class WhatsAppBotManager {
             this.sock = null;
           }
 
-          if (this.manualDisconnect) {
+          if (this.manualDisconnect || this.shuttingDown) {
             this.status = 'disconnected';
             this.connectedAt = null;
-            this.lastDisconnectReason = 'Disconnected by user';
+            this.lastDisconnectReason = this.shuttingDown
+              ? 'Server updating — session preserved'
+              : 'Disconnected by user';
             this.emitState();
             return;
           }
@@ -696,9 +1027,11 @@ export class WhatsAppBotManager {
             statusCode === DisconnectReason.loggedOut || statusCode === 401;
           const isRestartRequired =
             statusCode === DisconnectReason.restartRequired || statusCode === 515;
+          const isConnectionReplaced =
+            statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
 
           if (isLoggedOut) {
-            this.clearAuthDirectory();
+            await this.clearAuthDirectory();
             this.status = 'disconnected';
             this.connectedAt = null;
             this.botJid = null;
@@ -727,14 +1060,16 @@ export class WhatsAppBotManager {
             this.reconnectAttempt += 1;
             const delayMs = isRestartRequired
               ? 1000
-              : Math.min(30_000, 1500 * Math.pow(2, this.reconnectAttempt - 1));
+              : isConnectionReplaced
+                ? 14_000 + crypto.randomInt(0, 4000)
+                : Math.min(30_000, 1500 * Math.pow(2, this.reconnectAttempt - 1));
             this.status = 'reconnecting';
             this.connectedAt = null;
             this.lastDisconnectReason = `${reasonMessage}${statusCode ? ` (code ${statusCode})` : ''}`;
             this.addLog(
               'connection',
               'warn',
-              `${isRestartRequired ? 'Completing Multi-Device handshake restart' : `Connection interrupted (${this.lastDisconnectReason})`}. Reconnecting in ${Math.round(delayMs / 1000)}s...`
+              `${isRestartRequired ? 'Completing Multi-Device handshake restart' : isConnectionReplaced ? 'Socket replaced during update; backing off before resuming' : `Connection interrupted (${this.lastDisconnectReason})`}. Reconnecting in ${Math.round(delayMs / 1000)}s...`
             );
             this.emitState();
 
@@ -762,18 +1097,88 @@ export class WhatsAppBotManager {
       });
 
       sock.ev.on('messages.upsert', (event) => {
+        const config = this.store.getConfig();
         if (event.type !== 'notify') {
           for (const msg of event.messages) {
+            if (config.antiBugShield) {
+              const crashCheck = inspectMessageForCrashPayload(msg);
+              if (crashCheck.isCrash) {
+                this.store.incrementCrashPayloadsBlocked();
+                const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
+                const senderPhone = extractDigitsFromJid(senderJid) || 'unknown';
+                this.addLog(
+                  'security',
+                  'warn',
+                  `[Anti-Bug Shield] Intercepted sync crash payload (${crashCheck.reason}) from +${senderPhone}`,
+                  senderPhone
+                );
+                continue;
+              }
+            }
             this.cacheSyncedMessage(msg);
+            this.recordWaMessage(msg, { emit: true });
           }
           return;
         }
         for (const msg of event.messages) {
+          if (config.antiBugShield) {
+            const crashCheck = inspectMessageForCrashPayload(msg);
+            if (crashCheck.isCrash) {
+              this.store.incrementCrashPayloadsBlocked();
+              const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
+              const senderPhone = extractDigitsFromJid(senderJid) || 'unknown';
+              const chatJid = msg.key.remoteJid || '';
+              const isGroup = chatJid.endsWith('@g.us');
+
+              this.addLog(
+                'security',
+                'warn',
+                `[Anti-Bug Shield] Defended WhatsApp from crash payload (${crashCheck.reason}) from +${senderPhone}`,
+                senderPhone
+              );
+
+              if (isGroup && chatJid && msg.key.id) {
+                sock.sendMessage(chatJid, { delete: msg.key }).catch(() => {});
+              }
+
+              if (config.autoBlockBugSenders && !msg.key.fromMe) {
+                const ownerDigits = config.ownerNumber.replace(/\D/g, '');
+                if (senderPhone && (!ownerDigits || !senderPhone.includes(ownerDigits))) {
+                  sock.updateBlockStatus(senderJid, 'block').catch(() => {});
+                  this.addLog(
+                    'security',
+                    'warn',
+                    `[Anti-Bug Shield] Auto-blocked malicious sender +${senderPhone}`,
+                    senderPhone
+                  );
+                }
+              }
+
+              this.emitState();
+              continue;
+            }
+          }
+
+          this.recordWaMessage(msg, { emit: true });
           void this.handleIncomingMessage(sock, msg).catch((err) => {
             const errMsg = err instanceof Error ? err.message : String(err);
             this.addLog('error', 'error', `Message handler error: ${errMsg}`);
           });
         }
+      });
+
+      sock.ev.on('CB:action,im:battery' as any, (json: any) => {
+        this.applyBatteryNode(json);
+      });
+      sock.ev.on('CB:ib,,battery' as any, (json: any) => {
+        this.applyBatteryNode(json);
+      });
+      const ws = (sock as unknown as { ws?: { on?: (ev: string, fn: (n: any) => void) => void } }).ws;
+      ws?.on?.('CB:action,im:battery', (json: any) => {
+        this.applyBatteryNode(json);
+      });
+      ws?.on?.('CB:ib,,battery', (json: any) => {
+        this.applyBatteryNode(json);
       });
 
       sock.ev.on('group-participants.update', async (update) => {
@@ -784,7 +1189,7 @@ export class WhatsAppBotManager {
             if (reqs && reqs.length > 0) {
               const jids = reqs.map((p: any) => p.jid).filter(Boolean);
               if (jids.length > 0) {
-                await sock.groupRequestParticipantsUpdate(update.id, jids, 'approve');
+                await sock.groupRequestParticipantsUpdate(groupJidOrUpdate(update.id), jids, 'approve');
                 this.addLog('autoapprove', 'success', `Auto-approved ${jids.length} member(s) in group ${update.id}`);
               }
             }
@@ -794,20 +1199,101 @@ export class WhatsAppBotManager {
         }
       });
 
-      sock.ev.on('messaging-history.set', ({ messages }) => {
-        for (const msg of messages) {
-          this.cacheSyncedMessage(msg);
+      sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
+        if (Array.isArray(contacts)) {
+          for (const c of contacts) {
+            this.upsertWaContact(c.id, c.name || c.notify || c.verifiedName);
+          }
         }
+        if (Array.isArray(chats)) {
+          for (const ch of chats) {
+            if (!ch.id || ch.id === 'status@broadcast' || ch.id.endsWith('@newsletter')) continue;
+            this.ensureWaChat(ch.id, ch.name || undefined, Number(ch.unreadCount || 0));
+          }
+        }
+        if (Array.isArray(messages)) {
+          for (const msg of messages) {
+            this.cacheSyncedMessage(msg);
+            this.recordWaMessage(msg, { emit: false });
+          }
+        }
+        this.scheduleWaChatsEmit(150);
+      });
+
+      sock.ev.on('contacts.upsert', (contacts) => {
+        for (const c of contacts) {
+          this.upsertWaContact(c.id, c.name || c.notify || c.verifiedName);
+        }
+        this.scheduleWaChatsEmit(250);
+      });
+
+      sock.ev.on('contacts.update', (updates) => {
+        for (const c of updates) {
+          if (c.id) {
+            this.upsertWaContact(c.id, c.name || c.notify || c.verifiedName);
+          }
+        }
+        this.scheduleWaChatsEmit(250);
+      });
+
+      sock.ev.on('chats.upsert', (chats) => {
+        for (const ch of chats) {
+          if (!ch.id || ch.id === 'status@broadcast' || ch.id.endsWith('@newsletter')) continue;
+          this.ensureWaChat(ch.id, ch.name || undefined, typeof ch.unreadCount === 'number' ? ch.unreadCount : undefined);
+        }
+        this.scheduleWaChatsEmit(200);
+      });
+
+      sock.ev.on('chats.update', (updates) => {
+        for (const ch of updates) {
+          if (!ch.id || ch.id === 'status@broadcast' || ch.id.endsWith('@newsletter')) continue;
+          const existing = this.waChats.get(ch.id);
+          if (existing) {
+            if (ch.name) existing.name = ch.name;
+            if (typeof ch.unreadCount === 'number') existing.unreadCount = ch.unreadCount;
+          }
+        }
+        this.scheduleWaChatsEmit(200);
+      });
+
+      sock.ev.on('presence.update', ({ id, presences }) => {
+        if (!id || id === 'status@broadcast') return;
+        const values = Object.values(presences || {});
+        const latest = values[0]?.lastKnownPresence;
+        const mapped: WaChatSummary['presence'] =
+          latest === 'composing'
+            ? 'composing'
+            : latest === 'recording'
+              ? 'recording'
+              : latest === 'available'
+                ? 'available'
+                : 'unavailable';
+        const chat = this.waChats.get(id);
+        if (chat) {
+          chat.presence = mapped;
+        }
+        this.emitWaEvent({ type: 'presence', payload: { chatJid: id, presence: mapped } });
       });
 
       sock.ev.on('messages.update', async (updates) => {
         for (const item of updates) {
+          if (item.key?.remoteJid && item.key?.id && typeof item.update?.status === 'number') {
+            const mappedStatus: WaChatMessage['status'] =
+              item.update.status >= 4
+                ? 'read'
+                : item.update.status === 3
+                  ? 'delivered'
+                  : 'sent';
+            this.patchWaMessage(item.key.remoteJid, item.key.id, { status: mappedStatus });
+          }
+
           if (item.update?.message && item.key) {
             const fakeMsg = {
               key: item.key,
               message: item.update.message,
             } as WAMessage;
             this.cacheSyncedMessage(fakeMsg);
+            this.recordWaMessage(fakeMsg, { emit: true });
 
             const msgId = item.key.id;
             if (
@@ -883,9 +1369,9 @@ export class WhatsAppBotManager {
     this.manualDisconnect = false;
     this.clearReconnectTimer();
 
-    // Start from a fresh auth directory for reliable pairing
+    // Start from a fresh auth state for reliable pairing
     await this.teardownSocket(undefined);
-    this.clearAuthDirectory();
+    await this.clearAuthDirectory();
     this.pairingCode = null;
     this.pairingPhoneNumber = cleanNumber;
     this.pairingRequestedAt = new Date().toISOString();
@@ -939,7 +1425,7 @@ export class WhatsAppBotManager {
       this.pairingPhoneNumber = null;
       this.status = 'disconnected';
       await this.teardownSocket(undefined);
-      this.clearAuthDirectory();
+      await this.clearAuthDirectory();
       this.addLog('error', 'error', `Pairing request failed: ${msg}`);
       this.emitState();
       throw new Error(msg);
@@ -950,7 +1436,7 @@ export class WhatsAppBotManager {
     this.manualDisconnect = false;
     this.clearReconnectTimer();
     await this.teardownSocket(undefined);
-    this.clearAuthDirectory();
+    await this.clearAuthDirectory();
     this.pairingCode = null;
     this.pairingPhoneNumber = null;
     this.pairingRequestedAt = null;
@@ -998,7 +1484,7 @@ export class WhatsAppBotManager {
     await this.teardownSocket(undefined);
 
     if (clearSession) {
-      this.clearAuthDirectory();
+      await this.clearAuthDirectory();
       this.botJid = null;
       this.botPhone = null;
       this.botPushName = null;
@@ -1032,20 +1518,161 @@ export class WhatsAppBotManager {
     content: AnyMessageContent,
     quoted?: WAMessage
   ): Promise<void> {
+    const config = this.store.getConfig();
+
+    if (config.antiBanProtection && jid && !jid.endsWith('@newsletter') && jid !== 'status@broadcast') {
+      const lastSent = this.lastSentTimestampByJid.get(jid) || 0;
+      const now = Date.now();
+      const pacing = config.safePacingDelayMs || 750;
+      const elapsed = now - lastSent;
+
+      if (elapsed < pacing) {
+        const waitMs = pacing - elapsed + Math.floor(Math.random() * 180);
+        this.store.incrementAntiBanDelaysApplied();
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+
+      if (config.humanizedDelays) {
+        try {
+          const isAudio = 'audio' in content;
+          const presenceType = isAudio ? 'recording' : 'composing';
+          await sock.sendPresenceUpdate(presenceType, jid);
+          const presenceWait = isAudio
+            ? 500 + Math.floor(Math.random() * 400)
+            : 350 + Math.floor(Math.random() * 350);
+          await new Promise((resolve) => setTimeout(resolve, presenceWait));
+          await sock.sendPresenceUpdate('paused', jid).catch(() => {});
+        } catch {
+          // Ignore presence update error
+        }
+      }
+    }
+
+    let preparedContent: AnyMessageContent = content;
+    if (typeof content === 'object' && content !== null) {
+      const cloned = { ...(content as Record<string, unknown>) };
+      if (typeof cloned.text === 'string') {
+        cloned.text = enrichTextWithContextualEmojis(cloned.text);
+      }
+      if (typeof cloned.caption === 'string') {
+        cloned.caption = enrichTextWithContextualEmojis(cloned.caption);
+      }
+      preparedContent = cloned as AnyMessageContent;
+    }
+
     const sent = await sock.sendMessage(
       jid,
-      content,
+      preparedContent,
       quoted ? { quoted } : undefined
     );
+    this.lastSentTimestampByJid.set(jid, Date.now());
+
     if (sent?.key?.id) {
       this.sentMessageIds.add(sent.key.id);
       if (this.sentMessageIds.size > 500) {
         const first = this.sentMessageIds.values().next().value;
         if (first) this.sentMessageIds.delete(first);
       }
+      this.cacheRawMessage(sent);
+      this.recordWaMessage(sent, { emit: true });
     }
     this.store.incrementMessageSent();
-    this.emitState();
+    this.scheduleStateEmit();
+  }
+
+  private async sendInteractiveButtons(
+    sock: WASocket,
+    jid: string,
+    payload: InteractiveButtonPayload,
+    quoted?: WAMessage
+  ): Promise<void> {
+    const config = this.store.getConfig();
+    const safeButtons = payload.buttons.slice(0, 8);
+    const shortcutMap = new Map<string, string>();
+    safeButtons.forEach((btn, idx) => {
+      shortcutMap.set(String(idx + 1), btn.id);
+    });
+    this.pendingButtonShortcuts.set(jid, shortcutMap);
+    if (this.pendingButtonShortcuts.size > 200) {
+      const oldest = this.pendingButtonShortcuts.keys().next().value;
+      if (oldest) this.pendingButtonShortcuts.delete(oldest);
+    }
+
+    const enrichedBody = enrichTextWithContextualEmojis(payload.body);
+    const footerText = payload.footer || `⚡ ${config.botName} · Tap a button or reply 1-${safeButtons.length}`;
+
+    try {
+      const nativeButtons = safeButtons.slice(0, 5).map((btn) => ({
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: btn.text,
+          id: btn.id,
+        }),
+      }));
+
+      const waMsg = generateWAMessageFromContent(
+        jid,
+        {
+          viewOnceMessage: {
+            message: {
+              messageContextInfo: {
+                deviceListMetadata: {},
+                deviceListMetadataVersion: 2,
+              },
+              interactiveMessage: proto.Message.InteractiveMessage.create({
+                header: proto.Message.InteractiveMessage.Header.create({
+                  title: payload.title || `✨ ${config.botName}`,
+                  subtitle: '',
+                  hasMediaAttachment: false,
+                }),
+                body: proto.Message.InteractiveMessage.Body.create({
+                  text: enrichedBody,
+                }),
+                footer: proto.Message.InteractiveMessage.Footer.create({
+                  text: footerText,
+                }),
+                nativeFlowMessage:
+                  proto.Message.InteractiveMessage.NativeFlowMessage.create({
+                    buttons: nativeButtons,
+                  }),
+              }),
+            },
+          },
+        },
+        {
+          userJid: sock.user?.id || jid,
+          quoted,
+        }
+      );
+
+      if (waMsg?.message && waMsg.key?.id) {
+        await sock.relayMessage(jid, waMsg.message, {
+          messageId: waMsg.key.id,
+        });
+        this.lastSentTimestampByJid.set(jid, Date.now());
+        this.sentMessageIds.add(waMsg.key.id);
+        this.store.incrementMessageSent();
+        this.scheduleStateEmit();
+        return;
+      }
+    } catch {
+      // Fall back cleanly to universal numbered quick-reply action card
+    }
+
+    const numberedActions = safeButtons
+      .map((btn, idx) => `┃ [${idx + 1}️⃣] *${btn.text}*  →  \`${btn.id}\``)
+      .join('\n');
+
+    const fallbackText = [
+      enrichedBody,
+      ``,
+      `┏━━『 🎛️ *QUICK ACTION BUTTONS* 』`,
+      numberedActions,
+      `┗━━━━━━━━━━━━━━━━━━━━━━━`,
+      `_${footerText}_`,
+    ].join('\n');
+
+    await this.sendSafeMessage(sock, jid, { text: fallbackText }, quoted);
   }
 
   async sendOwnerDm(content: AnyMessageContent): Promise<boolean> {
@@ -1093,23 +1720,20 @@ export class WhatsAppBotManager {
       throw new Error('Broadcast message cannot be empty.');
     }
 
-    const targets = this.store.getKnownChats();
-    let sent = 0;
-    let failed = 0;
-    const config = this.store.getConfig();
-    const formatted = `*${config.botName} Broadcast*\n\n${cleanText}`;
-
-    for (const jid of targets) {
-      try {
-        await this.sendSafeMessage(this.sock, jid, { text: formatted });
-        sent += 1;
-      } catch {
-        failed += 1;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 350));
+    const selfJid = this.getSelfChatJid();
+    if (!selfJid) {
+      throw new Error('Paired phone Message-Yourself chat is not available yet.');
     }
 
-    return { total: targets.length, sent, failed };
+    const config = this.store.getConfig();
+    const formatted = `📣 *${config.botName} Announcement*\n\n${cleanText}`;
+
+    try {
+      await this.sendSafeMessage(this.sock, selfJid, { text: formatted });
+      return { total: 1, sent: 1, failed: 0 };
+    } catch {
+      return { total: 1, sent: 0, failed: 1 };
+    }
   }
 
   async executeDashboardCommand(rawInput: string): Promise<{
@@ -1118,6 +1742,11 @@ export class WhatsAppBotManager {
     durationMs: number;
     media?: CommandMediaAttachment;
   }> {
+    if (userManager.isUserTrialExpired(this.userId)) {
+      throw new Error(
+        'Your 10-day free trial has ended. Contact the administrator to upgrade to Pro or extend your trial.'
+      );
+    }
     const config = this.store.getConfig();
     let trimmed = rawInput.trim();
     if (!trimmed) {
@@ -1198,12 +1827,22 @@ export class WhatsAppBotManager {
       },
       sendToChat: async (_jid, content) => {
         if ('text' in content && content.text) {
-          outputs.push(content.text);
+          outputs.push(enrichTextWithContextualEmojis(content.text));
         } else if ('caption' in content && content.caption) {
-          outputs.push(content.caption);
+          outputs.push(enrichTextWithContextualEmojis(content.caption));
         } else if ('image' in content && !attachedMedia) {
-          outputs.push('[Generated image attachment ready for WhatsApp dispatch]');
+          outputs.push('🖼️ [Generated image attachment ready for WhatsApp dispatch]');
         }
+      },
+      sendButtons: async (_jid, payload) => {
+        const lines = [
+          payload.title ? `*${payload.title}*` : '',
+          enrichTextWithContextualEmojis(payload.body),
+          '',
+          ...payload.buttons.map((b, i) => `[${i + 1}] ${b.text} (${b.id})`),
+          payload.footer ? `\n_${payload.footer}_` : '',
+        ].filter(Boolean);
+        outputs.push(lines.join('\n'));
       },
       sendOwnerDm: async () => false,
       attachMedia: (media) => {
@@ -1211,8 +1850,11 @@ export class WhatsAppBotManager {
       },
       getRuntimeState: () => this.getState(),
       getKnownChats: () => this.store.getKnownChats(),
+      getPairedSelfChatsCount: () => getAllPairedSelfChatTargets().length,
+      isPlatformAdmin: userManager.isAdminUser(this.userId),
       lookupCachedMessage: (id) => this.rawMessagesCache.get(id),
       broadcastMessage: (bText) => this.broadcastMessage(bText),
+      broadcastToAllPairedSelfChats: (bText) => broadcastToAllPairedSelfChats(bText),
       onConfigChanged: () => {
         this.emitState();
         this.emitVault();
@@ -1494,6 +2136,7 @@ export class WhatsAppBotManager {
       protocolMsg.type === proto.Message.ProtocolMessage.Type.REVOKE &&
       protocolMsg.key?.id
     ) {
+      this.patchWaMessage(chatJid, protocolMsg.key.id, { deleted: true });
       if (config.antiDelete && !msg.key.fromMe) {
         const recovered = this.recentMessagesCache.get(protocolMsg.key.id);
         if (recovered) {
@@ -1660,8 +2303,12 @@ export class WhatsAppBotManager {
       })();
     }
 
-    const text = extractMessageText(msg).trim();
-    if (!text) return;
+    const rawText = extractMessageText(msg).trim();
+    if (!rawText) return;
+
+    const shortcutMapped =
+      /^[1-9]$/.test(rawText) && this.pendingButtonShortcuts.get(chatJid)?.get(rawText);
+    const text = shortcutMapped || rawText;
 
     const isOwner =
       Boolean(msg.key.fromMe) ||
@@ -1674,7 +2321,7 @@ export class WhatsAppBotManager {
     if (!msg.key.fromMe) {
       this.store.incrementMessageReceived();
       this.store.recordKnownChat(chatJid);
-      this.emitState();
+      this.scheduleStateEmit();
     }
 
     // Group Anti-Link protection
@@ -1716,6 +2363,15 @@ export class WhatsAppBotManager {
 
       const command = commandRegistry.get(commandName);
       if (!command) {
+        return;
+      }
+
+      if (userManager.isUserTrialExpired(this.userId)) {
+        if (isOwner) {
+          await reply(
+            '⏳ Your 10-day free trial for MARISEL-X ULTRA has ended. Please renew or contact the administrator to restore bot commands.'
+          ).catch(() => {});
+        }
         return;
       }
 
@@ -1761,6 +2417,7 @@ export class WhatsAppBotManager {
         pushName: msg.pushName || senderPhone,
         isGroup,
         isOwner,
+        isPlatformAdmin: userManager.isAdminUser(this.userId),
         prefix,
         commandName: command.name,
         args,
@@ -1770,12 +2427,16 @@ export class WhatsAppBotManager {
         reply,
         sendToChat: (targetJid, content, quoted) =>
           this.sendSafeMessage(sock, targetJid, content, quoted),
+        sendButtons: (targetJid, payload, quoted) =>
+          this.sendInteractiveButtons(sock, targetJid, payload, quoted),
         sendOwnerDm: (content) => this.sendOwnerDm(content),
         getRuntimeState: () => this.getState(),
         getKnownChats: () => this.store.getKnownChats(),
+        getPairedSelfChatsCount: () => getAllPairedSelfChatTargets().length,
         lookupCachedMessage: (id) => this.rawMessagesCache.get(id),
         isWithheldViewOnce: (id) => this.withheldViewOnceIds.has(id),
         broadcastMessage: (bText) => this.broadcastMessage(bText),
+        broadcastToAllPairedSelfChats: (bText) => broadcastToAllPairedSelfChats(bText),
         onConfigChanged: () => {
           this.emitState();
           this.emitVault();
@@ -1794,7 +2455,7 @@ export class WhatsAppBotManager {
           `Executed ${prefix}${command.name} for ${msg.pushName || senderPhone} (${this.lastLatencyMs}ms)`,
           senderPhone
         );
-        this.emitState();
+        this.scheduleStateEmit();
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         this.addLog(
@@ -1803,7 +2464,7 @@ export class WhatsAppBotManager {
           `Command ${prefix}${command.name} failed: ${errMsg}`,
           senderPhone
         );
-        await reply(`Command failed: ${errMsg}`).catch(() => {});
+      await reply(`Command failed: ${errMsg}`).catch(() => {});
       }
       return;
     }
@@ -1844,7 +2505,7 @@ export class WhatsAppBotManager {
     if (!aiRateCheck.allowed) return;
 
     try {
-      await sock.sendPresenceUpdate('composing', chatJid);
+      void sock.sendPresenceUpdate('composing', chatJid).catch(() => {});
       const aiReply = await geminiService.generateReply(chatJid, text, {
         useContext: true,
         userId: this.userId,
@@ -1861,9 +2522,655 @@ export class WhatsAppBotManager {
       const errMsg = err instanceof Error ? err.message : String(err);
       this.addLog('error', 'error', `Chatbot reply error: ${errMsg}`, senderPhone);
     } finally {
-      await sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
+      void sock.sendPresenceUpdate('paused', chatJid).catch(() => {});
     }
   }
+
+  // =========================================================================
+  // WhatsApp Web Companion Engine (Normal PC-style WhatsApp inside Web UI)
+  // =========================================================================
+
+  private upsertWaContact(jid: string | undefined | null, name: string | undefined | null): void {
+    if (!jid || !name || !name.trim()) return;
+    const cleanName = name.trim();
+    this.waContacts.set(jid, cleanName);
+    const digits = extractDigitsFromJid(jid);
+    if (digits) {
+      this.waContacts.set(digits, cleanName);
+    }
+    const chat = this.waChats.get(jid);
+    if (chat && (!chat.name || chat.name === chat.phone || chat.name === jid)) {
+      chat.name = cleanName;
+    }
+  }
+
+  private resolveChatDisplayName(jid: string, fallbackPushName?: string): string {
+    const existing = this.waChats.get(jid)?.name;
+    if (existing && existing !== jid && !/^\d+$/.test(existing)) return existing;
+    const byJid = this.waContacts.get(jid);
+    if (byJid) return byJid;
+    const digits = extractDigitsFromJid(jid);
+    const byDigits = digits ? this.waContacts.get(digits) : undefined;
+    if (byDigits) return byDigits;
+    if (fallbackPushName && fallbackPushName.trim()) return fallbackPushName.trim();
+    if (digits) return `+${digits}`;
+    return jid.split('@')[0] || jid;
+  }
+
+  private ensureWaChat(
+    jid: string,
+    explicitName?: string,
+    unreadCount?: number,
+    participantCount?: number
+  ): WaChatSummary {
+    const isGroup = jid.endsWith('@g.us');
+    const phone = isGroup ? '' : extractDigitsFromJid(jid);
+    let chat = this.waChats.get(jid);
+    if (!chat) {
+      chat = {
+        jid,
+        name: explicitName?.trim() || this.resolveChatDisplayName(jid),
+        phone,
+        isGroup,
+        unreadCount: typeof unreadCount === 'number' ? Math.max(0, unreadCount) : 0,
+        lastMessageText: '',
+        lastMessageTimestamp: 0,
+        lastMessageFromMe: false,
+        ...(typeof participantCount === 'number' ? { participantCount } : {}),
+      };
+      this.waChats.set(jid, chat);
+    } else {
+      if (explicitName && explicitName.trim()) chat.name = explicitName.trim();
+      if (typeof unreadCount === 'number') chat.unreadCount = Math.max(0, unreadCount);
+      if (typeof participantCount === 'number') chat.participantCount = participantCount;
+    }
+    return chat;
+  }
+
+  private syncParticipatingGroupsForWeb(sock: WASocket): void {
+    void sock
+      .groupFetchAllParticipating()
+      .then((groups) => {
+        for (const [jid, meta] of Object.entries(groups || {})) {
+          this.ensureWaChat(
+            jid,
+            meta.subject || undefined,
+            undefined,
+            Array.isArray(meta.participants) ? meta.participants.length : undefined
+          );
+          this.store.recordKnownChat(jid);
+        }
+        for (const knownJid of this.store.getKnownChats()) {
+          if (!this.waChats.has(knownJid)) {
+            this.ensureWaChat(knownJid);
+          }
+        }
+        this.scheduleWaChatsEmit(100);
+      })
+      .catch(() => {
+        for (const knownJid of this.store.getKnownChats()) {
+          if (!this.waChats.has(knownJid)) {
+            this.ensureWaChat(knownJid);
+          }
+        }
+        this.scheduleWaChatsEmit(100);
+      });
+  }
+
+  private patchWaMessage(
+    chatJid: string,
+    messageId: string,
+    patch: Partial<WaChatMessage>
+  ): void {
+    const list = this.waMessages.get(chatJid);
+    if (!list) return;
+    const target = list.find((m) => m.id === messageId);
+    if (!target) return;
+    Object.assign(target, patch);
+    if (patch.deleted) {
+      const chat = this.waChats.get(chatJid);
+      if (chat && list[list.length - 1]?.id === messageId) {
+        chat.lastMessageText = 'This message was deleted';
+        this.scheduleWaChatsEmit(100);
+      }
+    }
+    this.emitWaEvent({
+      type: 'message-update',
+      payload: { chatJid, messageId, patch },
+    });
+  }
+
+  private recordWaMessage(
+    msg: WAMessage,
+    options: { emit?: boolean } = {}
+  ): WaChatMessage | null {
+    if (!msg.key?.remoteJid || !msg.message) return null;
+    const chatJid = msg.key.remoteJid;
+    if (chatJid === 'status@broadcast' || chatJid.endsWith('@newsletter')) return null;
+
+    const rawMsg = msg.message;
+    const unwrapped = unwrapEnvelope(rawMsg) || rawMsg;
+
+    // Handle reactions cleanly onto the referenced target message
+    if (unwrapped.reactionMessage?.key?.id) {
+      const targetId = unwrapped.reactionMessage.key.id;
+      const emoji = unwrapped.reactionMessage.text || '';
+      const senderJid =
+        msg.key.participant ||
+        (msg.key.fromMe ? this.botJid || 'me' : chatJid);
+      const list = this.waMessages.get(chatJid);
+      if (list) {
+        const target = list.find((m) => m.id === targetId);
+        if (target) {
+          target.reactions = target.reactions.filter((r) => r.senderJid !== senderJid);
+          if (emoji) {
+            target.reactions.push({
+              emoji,
+              senderJid,
+              fromMe: Boolean(msg.key.fromMe),
+            });
+          }
+          if (options.emit) {
+            this.emitWaEvent({
+              type: 'message-update',
+              payload: {
+                chatJid,
+                messageId: targetId,
+                patch: { reactions: [...target.reactions] },
+              },
+            });
+          }
+        }
+      }
+      return null;
+    }
+
+    if (
+      unwrapped.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE &&
+      unwrapped.protocolMessage.key?.id
+    ) {
+      this.patchWaMessage(chatJid, unwrapped.protocolMessage.key.id, { deleted: true });
+      return null;
+    }
+
+    // Ignore internal history/app-state protocol frames
+    if (
+      unwrapped.protocolMessage ||
+      unwrapped.senderKeyDistributionMessage ||
+      unwrapped.messageContextInfo && Object.keys(unwrapped).length === 1
+    ) {
+      return null;
+    }
+
+    const msgId = msg.key.id || crypto.randomUUID();
+    const isGroup = chatJid.endsWith('@g.us');
+    const fromMe = Boolean(msg.key.fromMe);
+    const senderJid = isGroup
+      ? msg.key.participantAlt || msg.key.participant || chatJid
+      : fromMe
+        ? this.botJid || 'me'
+        : msg.key.remoteJidAlt || chatJid;
+    const senderPhone = fromMe
+      ? this.botPhone || 'You'
+      : extractDigitsFromJid(senderJid) || 'unknown';
+
+    if (!fromMe && msg.pushName) {
+      this.upsertWaContact(isGroup ? senderJid : chatJid, msg.pushName);
+    }
+
+    const senderName = fromMe
+      ? this.botPushName || 'You'
+      : this.waContacts.get(senderJid) || msg.pushName || `+${senderPhone}`;
+
+    let messageType: WaChatMessage['messageType'] = 'text';
+    let mimetype: string | undefined;
+    let fileName: string | undefined;
+    let caption: string | undefined;
+    let hasMedia = false;
+
+    if (unwrapped.imageMessage) {
+      messageType = 'image';
+      mimetype = unwrapped.imageMessage.mimetype || 'image/jpeg';
+      caption = unwrapped.imageMessage.caption || undefined;
+      hasMedia = true;
+    } else if (unwrapped.videoMessage) {
+      messageType = 'video';
+      mimetype = unwrapped.videoMessage.mimetype || 'video/mp4';
+      caption = unwrapped.videoMessage.caption || undefined;
+      hasMedia = true;
+    } else if (unwrapped.audioMessage) {
+      messageType = unwrapped.audioMessage.ptt ? 'ptt' : 'audio';
+      mimetype = unwrapped.audioMessage.mimetype || 'audio/ogg; codecs=opus';
+      hasMedia = true;
+    } else if (unwrapped.documentMessage) {
+      messageType = 'document';
+      mimetype = unwrapped.documentMessage.mimetype || 'application/octet-stream';
+      fileName = unwrapped.documentMessage.fileName || 'Document';
+      caption = unwrapped.documentMessage.caption || undefined;
+      hasMedia = true;
+    } else if (unwrapped.stickerMessage) {
+      messageType = 'sticker';
+      mimetype = unwrapped.stickerMessage.mimetype || 'image/webp';
+      hasMedia = true;
+    } else if (unwrapped.locationMessage || unwrapped.liveLocationMessage) {
+      messageType = 'location';
+    } else if (unwrapped.contactMessage || unwrapped.contactsArrayMessage) {
+      messageType = 'contact';
+    }
+
+    const text = extractMessageText(msg).trim();
+    if (!text && !hasMedia && messageType === 'text') {
+      return null;
+    }
+
+    const contextInfo =
+      unwrapped.extendedTextMessage?.contextInfo ||
+      unwrapped.imageMessage?.contextInfo ||
+      unwrapped.videoMessage?.contextInfo ||
+      unwrapped.documentMessage?.contextInfo ||
+      unwrapped.audioMessage?.contextInfo;
+
+    let quoted: WaChatMessage['quoted'] | undefined;
+    if (contextInfo?.quotedMessage) {
+      const qFake = { key: { remoteJid: chatJid }, message: contextInfo.quotedMessage } as WAMessage;
+      const qText = extractMessageText(qFake).trim();
+      const qParticipant = contextInfo.participant || '';
+      const qDigits = extractDigitsFromJid(qParticipant);
+      quoted = {
+        id: contextInfo.stanzaId || undefined,
+        senderName:
+          (qParticipant && this.waContacts.get(qParticipant)) ||
+          (qDigits ? `+${qDigits}` : 'Message'),
+        text: qText || 'Media message',
+      };
+    }
+
+    const isViewOnce = Boolean(
+      msg.key.isViewOnce ||
+        rawMsg.viewOnceMessage ||
+        rawMsg.viewOnceMessageV2 ||
+        rawMsg.viewOnceMessageV2Extension
+    );
+
+    const timestamp = normalizeTimestampMs(msg.messageTimestamp);
+
+    const chatMsg: WaChatMessage = {
+      id: msgId,
+      chatJid,
+      fromMe,
+      senderJid,
+      senderPhone,
+      senderName,
+      timestamp,
+      text: text || caption || '',
+      messageType,
+      mimetype,
+      fileName,
+      caption,
+      hasMedia,
+      quoted,
+      reactions: [],
+      status: fromMe ? 'sent' : undefined,
+      isViewOnce,
+    };
+
+    this.cacheRawMessage(msg);
+    this.store.recordKnownChat(chatJid);
+
+    const list = this.waMessages.get(chatJid) || [];
+    const existingIdx = list.findIndex((m) => m.id === msgId);
+    if (existingIdx !== -1) {
+      chatMsg.reactions = list[existingIdx].reactions;
+      list[existingIdx] = chatMsg;
+    } else {
+      list.push(chatMsg);
+      list.sort((a, b) => a.timestamp - b.timestamp);
+      if (list.length > 150) {
+        list.splice(0, list.length - 150);
+      }
+      this.waMessages.set(chatJid, list);
+    }
+
+    const chat = this.ensureWaChat(
+      chatJid,
+      !isGroup && !fromMe && msg.pushName ? msg.pushName : undefined
+    );
+    if (timestamp >= chat.lastMessageTimestamp) {
+      chat.lastMessageTimestamp = timestamp;
+      chat.lastMessageText = summarizeMessageForPreview(chatMsg);
+      chat.lastMessageFromMe = fromMe;
+      chat.presence = undefined;
+    }
+    if (options.emit && !fromMe && existingIdx === -1) {
+      chat.unreadCount += 1;
+    }
+
+    if (options.emit) {
+      this.emitWaEvent({
+        type: 'message',
+        payload: { chat: { ...chat }, message: chatMsg },
+      });
+      this.scheduleWaChatsEmit(150);
+    }
+
+    return chatMsg;
+  }
+
+  getWaChats(): WaChatSummary[] {
+    return Array.from(this.waChats.values()).sort(
+      (a, b) => b.lastMessageTimestamp - a.lastMessageTimestamp
+    );
+  }
+
+  getWaMessages(chatJid: string): WaChatMessage[] {
+    const chat = this.waChats.get(chatJid);
+    if (chat && chat.unreadCount > 0) {
+      chat.unreadCount = 0;
+      this.scheduleWaChatsEmit(100);
+    }
+    return [...(this.waMessages.get(chatJid) || [])];
+  }
+
+  async markWaChatRead(chatJid: string): Promise<void> {
+    const chat = this.waChats.get(chatJid);
+    if (chat) {
+      chat.unreadCount = 0;
+      this.scheduleWaChatsEmit(100);
+    }
+    if (!this.sock || this.status !== 'connected') return;
+    const msgs = this.waMessages.get(chatJid) || [];
+    const unreadIncoming = msgs
+      .filter((m) => !m.fromMe)
+      .slice(-5)
+      .map((m) => this.rawMessagesCache.get(m.id)?.key)
+      .filter((k): k is proto.IMessageKey => Boolean(k));
+    if (unreadIncoming.length > 0) {
+      await this.sock.readMessages(unreadIncoming).catch(() => {});
+    }
+  }
+
+  async sendWaPresence(
+    chatJid: string,
+    presence: 'composing' | 'recording' | 'paused'
+  ): Promise<void> {
+    if (!this.sock || this.status !== 'connected') return;
+    await this.sock.sendPresenceUpdate(presence, chatJid).catch(() => {});
+  }
+
+  async startWaChatByPhone(rawPhone: string): Promise<WaChatSummary> {
+    const digits = rawPhone.replace(/\D/g, '');
+    if (digits.length < 7 || digits.length > 15) {
+      throw new Error('Enter a valid international phone number (7 to 15 digits).');
+    }
+    let jid = `${digits}@s.whatsapp.net`;
+    if (this.sock && this.status === 'connected') {
+      try {
+        const checks = await this.sock.onWhatsApp(digits);
+        const match = Array.isArray(checks) ? checks[0] : undefined;
+        if (match && match.exists === false) {
+          throw new Error(`+${digits} is not registered on WhatsApp.`);
+        }
+        if (match?.jid) {
+          jid = match.jid;
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('not registered')) {
+          throw err;
+        }
+      }
+    }
+    const chat = this.ensureWaChat(jid);
+    if (!chat.lastMessageTimestamp) {
+      chat.lastMessageTimestamp = Date.now();
+    }
+    this.store.recordKnownChat(jid);
+    this.scheduleWaChatsEmit(50);
+    return { ...chat };
+  }
+
+  async sendWaWebMessage(params: {
+    chatJid: string;
+    text?: string;
+    quotedMessageId?: string;
+    attachment?: {
+      base64: string;
+      mimetype: string;
+      fileName?: string;
+      kind: 'image' | 'video' | 'audio' | 'ptt' | 'document';
+    };
+  }): Promise<WaChatMessage> {
+    if (!this.sock || this.status !== 'connected') {
+      throw new Error('WhatsApp is not connected. Pair your device first.');
+    }
+    const chatJid = params.chatJid.trim();
+    if (!chatJid) {
+      throw new Error('Target chat JID is required.');
+    }
+
+    const text = (params.text || '').trim();
+    if (!text && !params.attachment) {
+      throw new Error('Enter a message or attach a file to send.');
+    }
+
+    let content: AnyMessageContent;
+    if (params.attachment) {
+      const b64 = params.attachment.base64.includes(',')
+        ? params.attachment.base64.split(',').pop() || ''
+        : params.attachment.base64;
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length === 0 || buf.length > 16 * 1024 * 1024) {
+        throw new Error('Attachment must be non-empty and under 16 MB.');
+      }
+      const kind = params.attachment.kind;
+      if (kind === 'image') {
+        content = {
+          image: buf,
+          mimetype: params.attachment.mimetype || 'image/jpeg',
+          ...(text ? { caption: text } : {}),
+        };
+      } else if (kind === 'video') {
+        content = {
+          video: buf,
+          mimetype: params.attachment.mimetype || 'video/mp4',
+          ...(text ? { caption: text } : {}),
+        };
+      } else if (kind === 'ptt' || kind === 'audio') {
+        content = {
+          audio: buf,
+          mimetype: params.attachment.mimetype || 'audio/mp4',
+          ptt: kind === 'ptt',
+        };
+      } else {
+        content = {
+          document: buf,
+          mimetype: params.attachment.mimetype || 'application/octet-stream',
+          fileName: params.attachment.fileName || 'file',
+          ...(text ? { caption: text } : {}),
+        };
+      }
+    } else {
+      content = { text };
+    }
+
+    const quotedRaw = params.quotedMessageId
+      ? this.rawMessagesCache.get(params.quotedMessageId)
+      : undefined;
+
+    const sent = await this.sock.sendMessage(
+      chatJid,
+      content,
+      quotedRaw ? { quoted: quotedRaw } : undefined
+    );
+
+    if (sent?.key?.id) {
+      this.sentMessageIds.add(sent.key.id);
+      this.cacheRawMessage(sent);
+    }
+    this.store.incrementMessageSent();
+    this.store.recordKnownChat(chatJid);
+    this.scheduleStateEmit();
+
+    const recorded = sent ? this.recordWaMessage(sent, { emit: true }) : null;
+    if (recorded) return recorded;
+
+    const fallbackMsg: WaChatMessage = {
+      id: sent?.key?.id || crypto.randomUUID(),
+      chatJid,
+      fromMe: true,
+      senderJid: this.botJid || 'me',
+      senderPhone: this.botPhone || 'You',
+      senderName: this.botPushName || 'You',
+      timestamp: Date.now(),
+      text,
+      messageType: params.attachment ? params.attachment.kind : 'text',
+      mimetype: params.attachment?.mimetype,
+      fileName: params.attachment?.fileName,
+      hasMedia: Boolean(params.attachment),
+      reactions: [],
+      status: 'sent',
+    };
+    const list = this.waMessages.get(chatJid) || [];
+    list.push(fallbackMsg);
+    this.waMessages.set(chatJid, list);
+    const chat = this.ensureWaChat(chatJid);
+    chat.lastMessageTimestamp = fallbackMsg.timestamp;
+    chat.lastMessageText = summarizeMessageForPreview(fallbackMsg);
+    chat.lastMessageFromMe = true;
+    this.emitWaEvent({ type: 'message', payload: { chat: { ...chat }, message: fallbackMsg } });
+    this.scheduleWaChatsEmit(100);
+    return fallbackMsg;
+  }
+
+  async reactToWaMessage(
+    chatJid: string,
+    messageId: string,
+    emoji: string
+  ): Promise<void> {
+    if (!this.sock || this.status !== 'connected') {
+      throw new Error('WhatsApp is not connected.');
+    }
+    const raw = this.rawMessagesCache.get(messageId);
+    if (!raw?.key) {
+      throw new Error('Message reference not available in live cache.');
+    }
+    await this.sock.sendMessage(chatJid, {
+      react: { text: emoji, key: raw.key },
+    });
+    const list = this.waMessages.get(chatJid);
+    const target = list?.find((m) => m.id === messageId);
+    if (target) {
+      const meJid = this.botJid || 'me';
+      target.reactions = target.reactions.filter((r) => r.senderJid !== meJid);
+      if (emoji) {
+        target.reactions.push({ emoji, senderJid: meJid, fromMe: true });
+      }
+      this.emitWaEvent({
+        type: 'message-update',
+        payload: {
+          chatJid,
+          messageId,
+          patch: { reactions: [...target.reactions] },
+        },
+      });
+    }
+  }
+
+  async deleteWaMessage(chatJid: string, messageId: string): Promise<void> {
+    if (!this.sock || this.status !== 'connected') {
+      throw new Error('WhatsApp is not connected.');
+    }
+    const raw = this.rawMessagesCache.get(messageId);
+    if (!raw?.key) {
+      throw new Error('Message reference not available in live cache.');
+    }
+    await this.sock.sendMessage(chatJid, { delete: raw.key });
+    this.patchWaMessage(chatJid, messageId, { deleted: true });
+  }
+
+  async getWaAvatarUrl(jid: string): Promise<string | null> {
+    const cached = this.waAvatars.get(jid);
+    if (cached && Date.now() - cached.fetchedAt < 30 * 60 * 1000) {
+      return cached.url;
+    }
+    if (!this.sock || this.status !== 'connected') {
+      return cached?.url ?? null;
+    }
+    try {
+      const url = await this.sock.profilePictureUrl(jid, 'image');
+      this.waAvatars.set(jid, { url: url || null, fetchedAt: Date.now() });
+      return url || null;
+    } catch {
+      this.waAvatars.set(jid, { url: null, fetchedAt: Date.now() });
+      return null;
+    }
+  }
+
+  async getWaMediaBuffer(
+    messageId: string
+  ): Promise<{ buffer: Buffer; mimetype: string; fileName?: string } | null> {
+    const cached = this.waMediaDecryptedCache.get(messageId);
+    if (cached) return cached;
+
+    const vaultHit = this.store.getVaultFileByMessageId(messageId);
+    if (vaultHit && fs.existsSync(vaultHit.filePath)) {
+      const buf = fs.readFileSync(vaultHit.filePath);
+      return {
+        buffer: buf,
+        mimetype: vaultHit.item.mimetype,
+        fileName: vaultHit.item.filename,
+      };
+    }
+
+    const raw = this.rawMessagesCache.get(messageId);
+    if (!raw?.message || !this.sock) return null;
+
+    const unwrapped = unwrapEnvelope(raw.message) || raw.message;
+    const mimetype =
+      unwrapped.imageMessage?.mimetype ||
+      unwrapped.videoMessage?.mimetype ||
+      unwrapped.audioMessage?.mimetype ||
+      unwrapped.documentMessage?.mimetype ||
+      unwrapped.stickerMessage?.mimetype ||
+      'application/octet-stream';
+    const fileName = unwrapped.documentMessage?.fileName || undefined;
+
+    try {
+      const buffer = (await downloadMediaMessage(
+        raw,
+        'buffer',
+        {},
+        {
+          logger: silentLogger,
+          reuploadRequest: this.sock.updateMediaMessage,
+        }
+      )) as Buffer;
+
+      if (Buffer.isBuffer(buffer) && buffer.length > 0) {
+        this.waMediaDecryptedCache.set(messageId, { buffer, mimetype, fileName });
+        if (this.waMediaDecryptedCache.size > 80) {
+          const oldest = this.waMediaDecryptedCache.keys().next().value;
+          if (oldest) this.waMediaDecryptedCache.delete(oldest);
+        }
+        return { buffer, mimetype, fileName };
+      }
+    } catch {
+      // Fallback for view-once wrapped payloads
+      const vo = extractViewOnceMedia(raw.message, Boolean(raw.key?.isViewOnce));
+      if (vo) {
+        try {
+          const buf = await decryptViewOnceBuffer(this.sock, raw.key, vo);
+          return { buffer: buf, mimetype: vo.mimetype, fileName: vo.fileName };
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+}
+
+function groupJidOrUpdate(id: string): string {
+  return id;
 }
 
 type SocketEmitter = {
@@ -1884,6 +3191,9 @@ function bindSocketListeners(mgr: WhatsAppBotManager): void {
   mgr.onVaultChange((items) => {
     socketIoServer?.to(room).emit('bot:vault', items);
   });
+  mgr.onWaEvent((event) => {
+    socketIoServer?.to(room).emit('wa:event', event);
+  });
 }
 
 export function setSocketIoServer(io: SocketEmitter): void {
@@ -1902,7 +3212,11 @@ export function getWhatsAppManager(userId?: string | null): WhatsAppBotManager {
 }
 
 export async function initializeAllWhatsAppSessionsOnBoot(): Promise<void> {
-  const discovered = new Set<string>([DEFAULT_TENANT_ID]);
+  await userManager.hydrateFromDb();
+  await hydrateAllConfigStoresFromDb();
+  const dbTenants = await hydrateAuthCacheFromDb();
+
+  const discovered = new Set<string>([DEFAULT_TENANT_ID, ...dbTenants]);
   try {
     if (fs.existsSync(AUTH_SESSIONS_ROOT)) {
       for (const entry of fs.readdirSync(AUTH_SESSIONS_ROOT)) {
@@ -1925,6 +3239,83 @@ export async function initializeAllWhatsAppSessionsOnBoot(): Promise<void> {
       });
     }
   }
+}
+
+export async function shutdownAllWhatsAppManagers(): Promise<void> {
+  await Promise.allSettled(
+    Array.from(managerPool.values()).map((mgr) => mgr.prepareShutdown())
+  );
+  await Promise.allSettled([flushAllAuthWrites(), flushAllConfigWrites()]);
+}
+
+export function getAllPairedSelfChatTargets(): Array<{
+  userId: string;
+  jid: string;
+  phone: string;
+}> {
+  const seenJids = new Set<string>();
+  const targets: Array<{ userId: string; jid: string; phone: string }> = [];
+  for (const m of managerPool.values()) {
+    if (!m.isConnected()) continue;
+    const jid = m.getSelfChatJid();
+    if (!jid || seenJids.has(jid)) continue;
+    seenJids.add(jid);
+    targets.push({
+      userId: m.userId,
+      jid,
+      phone: jid.split('@')[0] || '',
+    });
+  }
+  return targets;
+}
+
+export async function broadcastToAllPairedSelfChats(
+  text: string
+): Promise<{ total: number; sent: number; failed: number }> {
+  const cleanText = text.trim();
+  if (!cleanText) {
+    throw new Error('Broadcast message cannot be empty.');
+  }
+
+  const seenJids = new Set<string>();
+  const connectedManagers: WhatsAppBotManager[] = [];
+  for (const m of managerPool.values()) {
+    if (!m.isConnected()) continue;
+    const selfJid = m.getSelfChatJid();
+    if (!selfJid || seenJids.has(selfJid)) continue;
+    seenJids.add(selfJid);
+    connectedManagers.push(m);
+  }
+
+  if (connectedManagers.length === 0) {
+    throw new Error('No paired WhatsApp bot users are currently connected.');
+  }
+
+  const formatted = [
+    `📣 *MARISEL-X ULTRA Announcement*`,
+    ``,
+    cleanText,
+    ``,
+    `_Delivered safely to your Message-Yourself chat._`,
+  ].join('\n');
+
+  let sent = 0;
+  let failed = 0;
+  for (const mgr of connectedManagers) {
+    try {
+      const ok = await mgr.sendSelfChatAnnouncement(formatted);
+      if (ok) {
+        sent += 1;
+      } else {
+        failed += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+
+  return { total: connectedManagers.length, sent, failed };
 }
 
 export function getAllActiveManagerStats(): Array<{

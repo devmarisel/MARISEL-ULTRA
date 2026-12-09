@@ -1,30 +1,64 @@
 {
-  "name": "MARISEL-X ULTRA — Tech Ecosystem",
+  "id": "/",
+  "name": "MARISEL-X ULTRA — App Edition",
   "short_name": "MARISEL-X",
-  "description": "One Platform. Every Technology. Infinite Possibilities. AI tools, WhatsApp Bot Studio, Cloud, CyberLab, AppForge, Community, Academy, Marketplace & Business Suite.",
+  "description": "One Platform. Every Technology. Infinite Possibilities. AI tools, WhatsApp Bot Studio, Cloud, CyberLab, AppForge, Music, Cinema & Business Suite.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
   "orientation": "any",
-  "theme_color": "#05080F",
-  "background_color": "#05080F",
+  "theme_color": "#050814",
+  "background_color": "#050814",
   "categories": ["developer", "productivity", "utilities", "education"],
   "icons": [
     {
       "src": "/pwa-192x192.png",
       "sizes": "192x192",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "/pwa-512x512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
       "src": "/pwa-maskable-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "WhatsApp Web",
+      "short_name": "Chats",
+      "description": "Open WhatsApp live inbox and commands",
+      "url": "/?tab=whatsapp-web",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Marisel AI Studio",
+      "short_name": "AI Studio",
+      "description": "Launch Gemini AI assistant and tools",
+      "url": "/?tab=ai-sandbox",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Music Studio",
+      "short_name": "Music",
+      "description": "Stream tracks with visualizer and EQ",
+      "url": "/?tab=music-studio",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Pair Phone",
+      "short_name": "Pairing",
+      "description": "Connect or manage your WhatsApp phone",
+      "url": "/?tab=pairing",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

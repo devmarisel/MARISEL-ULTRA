@@ -321,16 +321,16 @@ export function ToolsStudioTab({ apiFetch: _ }: ToolsStudioTabProps) {
       const url = downloadUrl.trim().toLowerCase();
       let platform = 'Universal Web Media';
       let title = 'Downloaded Media Stream';
-      let thumbnail = '/src/assets/images/cinema_action_poster.jpg';
+      let thumbnail = '/assets/images/cinema_action_poster.jpg';
 
       if (url.includes('youtube.com') || url.includes('youtu.be')) {
         platform = 'YouTube HD Video & Audio';
         title = 'Trending YouTube Video (Multi-Device Audio/Video Stream)';
-        thumbnail = '/src/assets/images/music_studio_cover.jpg';
+        thumbnail = '/assets/images/music_studio_cover.jpg';
       } else if (url.includes('tiktok.com')) {
         platform = 'TikTok HD No Watermark';
         title = 'TikTok Trending Sound & Video Reel';
-        thumbnail = '/src/assets/images/cinema_fantasy_poster.jpg';
+        thumbnail = '/assets/images/cinema_fantasy_poster.jpg';
       } else if (url.includes('instagram.com')) {
         platform = 'Instagram Reels & Stories';
         title = 'Instagram Reel 1080p High-Bitrate';

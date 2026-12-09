@@ -6,7 +6,8 @@ import {
   deleteDoc,
   doc,
   getDocFromServer,
-  getFirestore,
+  initializeFirestore,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -18,7 +19,11 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalAutoDetectLongPolling: true },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
@@ -74,21 +79,40 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
+export async function testFirestoreConnection(): Promise<void> {
+  if (!auth.currentUser) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(db, 'users', auth.currentUser.uid));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.error('Please check your Firebase configuration (Firestore client offline).');
     }
   }
 }
 
-void testConnection();
-
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const VALID_ACCENTS = ['emerald', 'sky', 'violet', 'amber'] as const;
 type AccentOption = (typeof VALID_ACCENTS)[number];
+
+function mapToRuleSafeAccent(accent: string): AccentOption {
+  if (accent === 'ocean') return 'sky';
+  if (accent === 'berry' || accent === 'prismatic') return 'violet';
+  if (accent === 'sunset' || accent === 'amber') return 'amber';
+  if (VALID_ACCENTS.includes(accent as AccentOption)) {
+    return accent as AccentOption;
+  }
+  return 'emerald';
+}
+
+function isOfflineOrUnavailableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+  return (
+    code === 'unavailable' ||
+    msg.includes('offline') ||
+    msg.includes('could not reach cloud firestore')
+  );
+}
 
 export interface FirestoreBookmarkItem {
   id: string;
@@ -103,19 +127,17 @@ export async function syncUserFirestoreProfile(
   uid: string,
   displayName: string,
   email: string | null,
-  preferredAccent: string = 'emerald'
+  preferredAccent: string = 'prismatic'
 ): Promise<void> {
   if (!uid || !VALID_ID_REGEX.test(uid) || uid.length > 128) return;
-  const safeAccent: AccentOption = VALID_ACCENTS.includes(preferredAccent as AccentOption)
-    ? (preferredAccent as AccentOption)
-    : 'emerald';
+  const safeAccent = mapToRuleSafeAccent(preferredAccent);
   const safeName = (displayName || 'MARISEL User').trim().slice(0, 80) || 'MARISEL User';
   const publicPath = `users/${uid}`;
 
   try {
     const publicRef = doc(db, 'users', uid);
-    const snap = await getDocFromServer(publicRef).catch(() => null);
-    if (snap && snap.exists()) {
+    const snap = await getDocFromServer(publicRef);
+    if (snap.exists()) {
       await updateDoc(publicRef, {
         displayName: safeName,
         preferredAccent: safeAccent,
@@ -131,6 +153,10 @@ export async function syncUserFirestoreProfile(
       });
     }
   } catch (error) {
+    if (isOfflineOrUnavailableError(error)) {
+      console.warn('Firestore profile sync skipped while offline.');
+      return;
+    }
     handleFirestoreError(error, OperationType.WRITE, publicPath);
   }
 
@@ -139,8 +165,8 @@ export async function syncUserFirestoreProfile(
     const privatePath = `users/${uid}/private/info`;
     try {
       const privateRef = doc(db, 'users', uid, 'private', 'info');
-      const snap = await getDocFromServer(privateRef).catch(() => null);
-      if (snap && snap.exists()) {
+      const snap = await getDocFromServer(privateRef);
+      if (snap.exists()) {
         await updateDoc(privateRef, {
           email: safeEmail,
           updatedAt: serverTimestamp(),
@@ -154,6 +180,9 @@ export async function syncUserFirestoreProfile(
         });
       }
     } catch (error) {
+      if (isOfflineOrUnavailableError(error)) {
+        return;
+      }
       handleFirestoreError(error, OperationType.WRITE, privatePath);
     }
   }
@@ -161,10 +190,11 @@ export async function syncUserFirestoreProfile(
 
 export function subscribeUserBookmarks(
   uid: string,
-  onData: (items: FirestoreBookmarkItem[]) => void
+  onData: (items: FirestoreBookmarkItem[]) => void,
+  onError?: (error: unknown) => void
 ): Unsubscribe {
   const path = 'bookmarks';
-  const q = query(collection(db, path), where('ownerId', '==', uid));
+  const q = query(collection(db, path), where('ownerId', '==', uid), limit(50));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -182,6 +212,11 @@ export function subscribeUserBookmarks(
       onData(list);
     },
     (error) => {
+      if (onError) {
+        onError(error);
+        return;
+      }
+      if (isOfflineOrUnavailableError(error)) return;
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );

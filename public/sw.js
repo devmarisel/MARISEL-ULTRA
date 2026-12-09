@@ -1,4 +1,4 @@
-const CACHE_NAME = 'marisel-x-ultra-v1';
+const CACHE_NAME = 'marisel-x-ultra-v2';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
@@ -47,7 +47,7 @@ self.addEventListener('fetch', (event) => {
           const shell = await caches.match('/');
           if (shell) return shell;
         }
-        return new Response('Offline — cached shell unavailable', { status: 503 });
+        return new Response('Offline — cached app shell unavailable', { status: 503 });
       })
   );
 });

@@ -6,6 +6,7 @@ import type { ActivityLogEntry, BotRuntimeState, LogCategory } from '../types';
 interface BroadcastLogsTabProps {
   state: BotRuntimeState;
   logs: ActivityLogEntry[];
+  isAdmin?: boolean;
   onBroadcast: (
     message: string
   ) => Promise<{ total: number; sent: number; failed: number }>;
@@ -15,6 +16,7 @@ interface BroadcastLogsTabProps {
 export function BroadcastLogsTab({
   state,
   logs,
+  isAdmin = false,
   onBroadcast,
   onClearLogs,
 }: BroadcastLogsTabProps) {
@@ -27,6 +29,12 @@ export function BroadcastLogsTab({
     'all'
   );
   const [search, setSearch] = useState('');
+
+  const pairedTargetsCount = isAdmin
+    ? (state.pairedSelfChatsCount ?? (state.status === 'connected' ? 1 : 0))
+    : state.status === 'connected'
+      ? 1
+      : 0;
 
   const filteredLogs = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -52,7 +60,7 @@ export function BroadcastLogsTab({
     try {
       const res = await onBroadcast(message.trim());
       setResultMsg(
-        `Broadcast completed: ${res.sent} delivered, ${res.failed} failed out of ${res.total} known chat(s).`
+        `Delivered safely to ${res.sent}/${res.total} paired bot "Message Yourself" self-chat(s) (${res.failed} failed). Zero contacts or groups contacted.`
       );
       setMessage('');
     } catch (err) {
@@ -71,14 +79,16 @@ export function BroadcastLogsTab({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-lg font-semibold text-white">
-              Broadcast Dispatcher
+              Paired Bot Self-Chat Broadcast
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Send an announcement to all recorded active chats ({state.knownChatsCount} targets)
+              {isAdmin
+                ? `Sends only to every paired bot user's own WhatsApp "Message Yourself" chat (${pairedTargetsCount} paired device${pairedTargetsCount === 1 ? '' : 's'}) — never spams contacts or groups.`
+                : 'Sends safely only to your paired WhatsApp "Message Yourself" chat — never spams third-party contacts or groups.'}
             </p>
           </div>
-          <span className="font-mono text-xs text-slate-400">
-            Command equivalent: {state.config.prefix}broadcast
+          <span className="font-mono text-xs text-cyan-300">
+            Command: {state.config.prefix}broadcast
           </span>
         </div>
 
@@ -87,11 +97,11 @@ export function BroadcastLogsTab({
             rows={3}
             value={message}
             onChange={(e) => setMessage(e.target.value)}
-            disabled={state.status !== 'connected' || sending}
+            disabled={(!isAdmin && state.status !== 'connected') || sending}
             placeholder={
-              state.status === 'connected'
-                ? 'Type announcement to broadcast across active WhatsApp chats...'
-                : 'Connect WhatsApp first to enable broadcasts...'
+              pairedTargetsCount > 0
+                ? 'Type announcement to deliver to paired bots via their Message Yourself chat...'
+                : 'Pair & connect a WhatsApp device first to send a Message-Yourself broadcast...'
             }
             className="w-full bg-[#090D14] border border-white/[0.1] rounded-lg p-3.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500 disabled:opacity-50"
           />
@@ -108,20 +118,19 @@ export function BroadcastLogsTab({
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-4">
-            <p className="text-xs text-slate-500">
-              Messages are throttled automatically (350ms interval) to protect
-              account reputation.
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <p className="text-xs text-slate-400">
+              Strict privacy routing: delivers only to paired <strong className="text-emerald-300">Message Yourself</strong> self-chats ({pairedTargetsCount} online) with humanized pacing.
             </p>
             <button
               type="submit"
               disabled={
-                state.status !== 'connected' || sending || !message.trim()
+                pairedTargetsCount === 0 || sending || !message.trim()
               }
-              className="h-10 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="h-10 px-4 rounded-lg mx-accent-btn disabled:opacity-50 text-sm font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Megaphone className="w-4 h-4" />
-              <span>{sending ? 'Broadcasting...' : 'Send Broadcast'}</span>
+              <span>{sending ? 'Dispatching...' : 'Send to Message Yourself'}</span>
             </button>
           </div>
         </form>

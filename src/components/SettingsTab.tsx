@@ -1,5 +1,16 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { Lock, Save, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  CalendarClock,
+  Crown,
+  Download,
+  Lock,
+  Save,
+  ShieldCheck,
+  ShieldAlert,
+  Clock,
+  Info,
+  Upload,
+} from 'lucide-react';
 import type { AuthStatus, BotConfig, BotRuntimeState } from '../types';
 
 interface SettingsTabProps {
@@ -44,6 +55,21 @@ export function SettingsTab({
   const [autoApproveMembers, setAutoApproveMembers] = useState(
     state.config.autoApproveMembers
   );
+  const [antiBugShield, setAntiBugShield] = useState(
+    state.config.antiBugShield ?? true
+  );
+  const [autoBlockBugSenders, setAutoBlockBugSenders] = useState(
+    state.config.autoBlockBugSenders ?? false
+  );
+  const [antiBanProtection, setAntiBanProtection] = useState(
+    state.config.antiBanProtection ?? true
+  );
+  const [humanizedDelays, setHumanizedDelays] = useState(
+    state.config.humanizedDelays ?? true
+  );
+  const [safePacingDelayMs, setSafePacingDelayMs] = useState(
+    state.config.safePacingDelayMs ?? 750
+  );
 
   const [savingConfig, setSavingConfig] = useState(false);
   const [configMsg, setConfigMsg] = useState<string | null>(null);
@@ -54,6 +80,78 @@ export function SettingsTab({
   const [savingPass, setSavingPass] = useState(false);
   const [passMsg, setPassMsg] = useState<string | null>(null);
   const [passErr, setPassErr] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportConfig = () => {
+    const backup = {
+      exportedAt: new Date().toISOString(),
+      platform: 'MARISEL-X ULTRA',
+      config: state.config,
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `marisel-bot-config-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setConfigErr(null);
+    setConfigMsg('Configuration backup exported as JSON.');
+  };
+
+  const handleImportConfig = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setConfigErr(null);
+    setConfigMsg(null);
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as { config?: Partial<BotConfig> } | Partial<BotConfig>;
+      const cfg =
+        parsed && typeof parsed === 'object' && 'config' in parsed && parsed.config
+          ? parsed.config
+          : (parsed as Partial<BotConfig>);
+      if (!cfg || typeof cfg !== 'object') {
+        throw new Error('Invalid JSON backup structure.');
+      }
+      await onUpdateConfig({
+        prefix: typeof cfg.prefix === 'string' ? cfg.prefix : undefined,
+        ownerName: typeof cfg.ownerName === 'string' ? cfg.ownerName : undefined,
+        ownerNumber: typeof cfg.ownerNumber === 'string' ? cfg.ownerNumber : undefined,
+        repoUrl: typeof cfg.repoUrl === 'string' ? cfg.repoUrl : undefined,
+        antiSpamCooldownSec:
+          typeof cfg.antiSpamCooldownSec === 'number' ? cfg.antiSpamCooldownSec : undefined,
+        antiSpamMaxPerMinute:
+          typeof cfg.antiSpamMaxPerMinute === 'number' ? cfg.antiSpamMaxPerMinute : undefined,
+        autoReconnect: typeof cfg.autoReconnect === 'boolean' ? cfg.autoReconnect : undefined,
+        menuImageEnabled:
+          typeof cfg.menuImageEnabled === 'boolean' ? cfg.menuImageEnabled : undefined,
+        autoViewOnce: typeof cfg.autoViewOnce === 'boolean' ? cfg.autoViewOnce : undefined,
+        autoViewOnceForward:
+          typeof cfg.autoViewOnceForward === 'boolean' ? cfg.autoViewOnceForward : undefined,
+        antiDelete: typeof cfg.antiDelete === 'boolean' ? cfg.antiDelete : undefined,
+        autoStatusView: typeof cfg.autoStatusView === 'boolean' ? cfg.autoStatusView : undefined,
+        antiLinkEnabled: typeof cfg.antiLinkEnabled === 'boolean' ? cfg.antiLinkEnabled : undefined,
+        autoApproveMembers:
+          typeof cfg.autoApproveMembers === 'boolean' ? cfg.autoApproveMembers : undefined,
+        antiBugShield: typeof cfg.antiBugShield === 'boolean' ? cfg.antiBugShield : undefined,
+        autoBlockBugSenders:
+          typeof cfg.autoBlockBugSenders === 'boolean' ? cfg.autoBlockBugSenders : undefined,
+        antiBanProtection:
+          typeof cfg.antiBanProtection === 'boolean' ? cfg.antiBanProtection : undefined,
+        humanizedDelays:
+          typeof cfg.humanizedDelays === 'boolean' ? cfg.humanizedDelays : undefined,
+        safePacingDelayMs:
+          typeof cfg.safePacingDelayMs === 'number' ? cfg.safePacingDelayMs : undefined,
+      });
+      setConfigMsg('Configuration restored from backup JSON.');
+    } catch (err) {
+      setConfigErr(err instanceof Error ? err.message : 'Failed to import JSON configuration.');
+    }
+  };
 
   useEffect(() => {
     setPrefix(state.config.prefix);
@@ -70,6 +168,11 @@ export function SettingsTab({
     setAutoStatusView(state.config.autoStatusView);
     setAntiLinkEnabled(state.config.antiLinkEnabled);
     setAutoApproveMembers(state.config.autoApproveMembers);
+    setAntiBugShield(state.config.antiBugShield ?? true);
+    setAutoBlockBugSenders(state.config.autoBlockBugSenders ?? false);
+    setAntiBanProtection(state.config.antiBanProtection ?? true);
+    setHumanizedDelays(state.config.humanizedDelays ?? true);
+    setSafePacingDelayMs(state.config.safePacingDelayMs ?? 750);
   }, [state.config]);
 
   const handleSaveConfig = async (e: FormEvent) => {
@@ -93,8 +196,13 @@ export function SettingsTab({
         autoStatusView,
         antiLinkEnabled,
         autoApproveMembers,
+        antiBugShield,
+        autoBlockBugSenders,
+        antiBanProtection,
+        humanizedDelays,
+        safePacingDelayMs: Number(safePacingDelayMs),
       });
-      setConfigMsg('Bot and owner configuration updated.');
+      setConfigMsg('Bot, security shield, and protection settings updated.');
     } catch (err) {
       setConfigErr(
         err instanceof Error ? err.message : 'Unable to save settings.'
@@ -200,14 +308,41 @@ export function SettingsTab({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       <section className="lg:col-span-7 bg-[#101622] border border-white/[0.07] rounded-xl p-6 space-y-6">
-        <div>
-          <h2 className="text-lg font-semibold text-white">
-            Bot, Owner & Protection Settings
-          </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Configure owner privileges, command prefix, View-Once automation,
-            Anti-Delete, and flood protection.
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold text-white">
+              Bot, Owner & Protection Settings
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Configure owner privileges, command prefix, View-Once automation,
+              Anti-Delete, and flood protection.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleExportConfig}
+              className="h-9 px-3 rounded-lg bg-[#151D2C] hover:bg-[#1D273B] border border-white/[0.1] text-xs font-medium text-cyan-300 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="h-9 px-3 rounded-lg bg-[#151D2C] hover:bg-[#1D273B] border border-white/[0.1] text-xs font-medium text-violet-300 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Import</span>
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleImportConfig(e)}
+              className="hidden"
+            />
+          </div>
         </div>
 
         <form onSubmit={handleSaveConfig} className="space-y-5">
@@ -348,6 +483,148 @@ export function SettingsTab({
             ))}
           </div>
 
+          {/* Anti-Bug Shield & Anti-Ban Protection Engine */}
+          <div className="p-5 rounded-xl bg-gradient-to-br from-[#121b2d] to-[#0a101b] border border-emerald-500/20 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                    Anti-Bug & Account Ban Defense Shield
+                    <span className="px-2 py-0.5 rounded text-[10px] font-mono font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      LIVE ACTIVE
+                    </span>
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Defends WhatsApp against freeze payloads (virtex / trava) and prevents automated bans.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-mono">
+                <span className="px-2.5 py-1 rounded-md bg-[#0b1019] border border-white/[0.08] text-emerald-400">
+                  🛡️ {Number(state.stats.crashPayloadsBlocked || 0).toLocaleString()} Blocked
+                </span>
+                <span className="px-2.5 py-1 rounded-md bg-[#0b1019] border border-white/[0.08] text-cyan-400">
+                  ⏱️ {Number(state.stats.antiBanDelaysApplied || 0).toLocaleString()} Paced
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="p-3.5 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white truncate">Anti-Bug (Virtex) Shield</p>
+                  <p className="text-xs text-slate-400 mt-0.5">Filter zero-width floods, zalgo, & vCard bombs</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={antiBugShield}
+                  onClick={() => setAntiBugShield((v) => !v)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    antiBugShield
+                      ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-[#151D2C] text-slate-400 border border-white/[0.08]'
+                  }`}
+                >
+                  {antiBugShield ? 'Protected' : 'Off'}
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white truncate">Auto-Block Attackers</p>
+                  <p className="text-xs text-slate-400 mt-0.5">Instantly block numbers transmitting crash codes</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoBlockBugSenders}
+                  onClick={() => setAutoBlockBugSenders((v) => !v)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    autoBlockBugSenders
+                      ? 'bg-red-500/20 text-red-300 border border-red-500/30'
+                      : 'bg-[#151D2C] text-slate-400 border border-white/[0.08]'
+                  }`}
+                >
+                  {autoBlockBugSenders ? 'Auto-Block' : 'Off'}
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white truncate">Anti-Ban Outbound Pacing</p>
+                  <p className="text-xs text-slate-400 mt-0.5">Jitter-paced queues to avoid spam detection</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={antiBanProtection}
+                  onClick={() => setAntiBanProtection((v) => !v)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    antiBanProtection
+                      ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-[#151D2C] text-slate-400 border border-white/[0.08]'
+                  }`}
+                >
+                  {antiBanProtection ? 'Active' : 'Off'}
+                </button>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-[#090D14] border border-white/[0.07] flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white truncate">Humanized Presence</p>
+                  <p className="text-xs text-slate-400 mt-0.5">Simulate typing & voice recording before sending</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={humanizedDelays}
+                  onClick={() => setHumanizedDelays((v) => !v)}
+                  className={`h-8 px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    humanizedDelays
+                      ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-[#151D2C] text-slate-400 border border-white/[0.08]'
+                  }`}
+                >
+                  {humanizedDelays ? 'Simulating' : 'Off'}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="cfg-safe-pacing" className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-cyan-400" />
+                  Safe Message Pacing Delay: <span className="font-mono text-cyan-300">{safePacingDelayMs}ms</span>
+                </label>
+                <span className="text-[11px] text-slate-400">Recommended: 600 - 1000ms</span>
+              </div>
+              <input
+                id="cfg-safe-pacing"
+                type="range"
+                min={250}
+                max={3000}
+                step={50}
+                value={safePacingDelayMs}
+                onChange={(e) => setSafePacingDelayMs(Number(e.target.value))}
+                className="w-full accent-emerald-500 cursor-pointer"
+              />
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-[#080d16] border border-white/[0.06] text-xs text-slate-300 flex items-start gap-2.5">
+              <Info className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-medium text-slate-200">Official WhatsApp Cloud API vs. Web Companion</p>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Meta's <em>Official API</em> requires a Meta Business Manager, per-template fees, and cannot be run on standard phone WhatsApp apps. Unofficial bots connect as WhatsApp Web companions. Our Anti-Ban engine prevents bans by ensuring your bot behaves like a human companion—preventing high-frequency blasts, faking realistic typing presence, and intercepting dangerous crash payloads.
+                </p>
+              </div>
+            </div>
+          </div>
+
           {configErr && (
             <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-300">
               {configErr}
@@ -363,7 +640,7 @@ export function SettingsTab({
           <button
             type="submit"
             disabled={savingConfig}
-            className="h-10 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer"
+            className="h-10 px-5 rounded-lg mx-accent-btn disabled:opacity-50 text-white text-sm font-semibold flex items-center gap-2 transition-all cursor-pointer"
           >
             <Save className="w-4 h-4" />
             <span>{savingConfig ? 'Saving...' : 'Save Configuration'}</span>
@@ -372,10 +649,64 @@ export function SettingsTab({
       </section>
 
       <div className="lg:col-span-5 space-y-6">
+        {/* 10-Day Free Trial & Membership Card */}
+        <section className="bg-[#101622] border border-indigo-400/20 rounded-xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Crown className="w-4 h-4 text-amber-400" />
+              <h3 className="text-base font-semibold text-white">
+                Plan & Trial Membership
+              </h3>
+            </div>
+            <span className="font-mono text-xs font-semibold text-cyan-300">
+              {authStatus.user?.role === 'admin' || authStatus.user?.plan === 'unlimited'
+                ? 'UNLIMITED'
+                : authStatus.user?.plan === 'pro'
+                  ? 'PRO'
+                  : '10-DAY TRIAL'}
+            </span>
+          </div>
+
+          {authStatus.user?.role === 'admin' || authStatus.user?.plan === 'unlimited' ? (
+            <p className="text-xs text-emerald-300">
+              Full platform administrator access with unlimited Multi-Device bots, AI usage, and maintenance controls.
+            </p>
+          ) : authStatus.user?.plan === 'pro' ? (
+            <p className="text-xs text-fuchsia-300">
+              Pro membership active. All WhatsApp bot commands, studios, and cloud storage remain unlocked without trial expiration.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-300 flex items-center gap-1.5">
+                  <CalendarClock className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Remaining Free Trial</span>
+                </span>
+                <span className="font-mono font-semibold text-amber-300 tabular-nums">
+                  {authStatus.user?.daysRemaining ?? 10} of 10 days left
+                </span>
+              </div>
+              <div className="h-2 w-full rounded bg-[#070B14] overflow-hidden">
+                <div
+                  className="h-full rounded bg-gradient-to-r from-amber-400 via-pink-500 to-cyan-400"
+                  style={{
+                    width: `${Math.min(100, Math.max(8, Math.round(((authStatus.user?.daysRemaining ?? 10) / 10) * 100)))}%`,
+                  }}
+                />
+              </div>
+              {authStatus.user?.trialExpiresAt && (
+                <p className="text-[11px] font-mono text-slate-400">
+                  Trial ends on {new Date(authStatus.user.trialExpiresAt).toLocaleDateString()}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+
         {/* Owner & Architecture Info */}
         <section className="bg-[#101622] border border-white/[0.07] rounded-xl p-6 space-y-4">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <ShieldCheck className="w-4 h-4 text-cyan-400" />
             <h3 className="text-base font-semibold text-white">
               Owner & Application Info
             </h3>

@@ -22,7 +22,7 @@ import {
   verifyPasscode,
 } from './server/auth/dashboardAuth.ts';
 import { firewallMiddleware, ipFirewall } from './server/auth/ipFirewall.ts';
-import { userManager } from './server/auth/userManager.ts';
+import { userManager, type SubscriptionPlan } from './server/auth/userManager.ts';
 import { adminWorkflow } from './server/bot/admin.ts';
 import { commandRegistry } from './server/bot/commandRegistry.ts';
 import {
@@ -31,10 +31,13 @@ import {
   searchEnhancedCatalogTracks,
 } from './server/bot/commands/music.ts';
 import {
+  broadcastToAllPairedSelfChats,
   getAllActiveManagerStats,
+  getAllPairedSelfChatTargets,
   getWhatsAppManager,
   initializeAllWhatsAppSessionsOnBoot,
   setSocketIoServer,
+  shutdownAllWhatsAppManagers,
   whatsappManager,
 } from './server/bot/whatsapp.ts';
 import { getConfigStore } from './server/config/store.ts';
@@ -87,6 +90,12 @@ async function startServer() {
     socket.emit('bot:state', mgr.getState());
     socket.emit('bot:logs', mgr.getLogs());
     socket.emit('bot:vault', store.getVaultItems());
+    socket.emit('wa:event', { type: 'chats', payload: mgr.getWaChats() });
+    socket.on('wa:presence', (payload: { chatJid?: string; presence?: 'composing' | 'recording' | 'paused' }) => {
+      if (payload?.chatJid && payload?.presence) {
+        void mgr.sendWaPresence(String(payload.chatJid), payload.presence);
+      }
+    });
   });
 
   // Public health check
@@ -102,24 +111,59 @@ async function startServer() {
   app.get('/api/auth/status', (req, res) => {
     const { token } = resolveRequestToken(req);
     const auth = verifyAuthToken(token);
+    const safeUser = auth ? userManager.getSafeUserById(auth.userId) : null;
     res.json({
       authenticated: Boolean(auth),
-      user: auth ? { userId: auth.userId, email: auth.email, role: auth.role } : null,
+      maintenance: ipFirewall.getMaintenance(),
+      user: auth
+        ? {
+            userId: auth.userId,
+            email: auth.email,
+            role: auth.role,
+            plan: safeUser?.plan || (auth.role === 'admin' ? 'unlimited' : 'trial'),
+            trialStartedAt: safeUser?.trialStartedAt,
+            trialExpiresAt: safeUser?.trialExpiresAt ?? null,
+            daysRemaining: safeUser?.daysRemaining ?? 10,
+            hoursRemaining: safeUser?.hoursRemaining ?? 240,
+            isTrialExpired: safeUser?.isTrialExpired ?? false,
+          }
+        : null,
     });
   });
 
   app.get('/api/auth/socket-token', requireDashboardAuth, (req, res) => {
     const { token } = resolveRequestToken(req);
     const auth = (req as any).auth;
+    const safeUser = auth ? userManager.getSafeUserById(auth.userId) : null;
     res.json({
       token,
-      user: auth ? { userId: auth.userId, email: auth.email, role: auth.role } : null,
+      maintenance: ipFirewall.getMaintenance(),
+      user: auth
+        ? {
+            userId: auth.userId,
+            email: auth.email,
+            role: auth.role,
+            plan: safeUser?.plan || (auth.role === 'admin' ? 'unlimited' : 'trial'),
+            trialStartedAt: safeUser?.trialStartedAt,
+            trialExpiresAt: safeUser?.trialExpiresAt ?? null,
+            daysRemaining: safeUser?.daysRemaining ?? 10,
+            hoursRemaining: safeUser?.hoursRemaining ?? 240,
+            isTrialExpired: safeUser?.isTrialExpired ?? false,
+          }
+        : null,
     });
   });
 
   app.post('/api/auth/signup', (req, res) => {
     try {
       const { email, password } = req.body || {};
+      const maint = ipFirewall.getMaintenance();
+      const normalized = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      if (maint.enabled && normalized !== 'affulnana112@gmail.com') {
+        res.status(503).json({ error: maint.message, maintenance: true });
+        return;
+      }
+
       const ip = ipFirewall.extractClientIp(req);
       const ua = req.headers['user-agent'] as string | undefined;
       const uaInfo = ipFirewall.parseUserAgentSummary(ua);
@@ -181,6 +225,15 @@ async function startServer() {
         country: geo.country,
         city: geo.city,
       });
+      const maint = ipFirewall.getMaintenance();
+      if (
+        maint.enabled &&
+        user.role !== 'admin' &&
+        user.email.toLowerCase() !== 'affulnana112@gmail.com'
+      ) {
+        res.status(503).json({ error: maint.message, maintenance: true });
+        return;
+      }
       const { token, expiresAt } = issueAuthToken(user.id, user.email, user.role);
       setSessionCookie(req, res, token);
 
@@ -244,6 +297,16 @@ async function startServer() {
         country: geo.country,
         city: geo.city,
       });
+
+      const maint = ipFirewall.getMaintenance();
+      if (
+        maint.enabled &&
+        user.role !== 'admin' &&
+        user.email.toLowerCase() !== 'affulnana112@gmail.com'
+      ) {
+        res.status(503).json({ error: maint.message, maintenance: true });
+        return;
+      }
 
       if (isCloudSqlConfigured()) {
         try {
@@ -473,6 +536,56 @@ async function startServer() {
       res.json({ ok: true, users });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Notes update failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/users/:id/extend-trial', requireAdminRole as any, (req, res) => {
+    try {
+      const days = Number(req.body?.days || 10);
+      const users = userManager.extendUserTrial(req.params.id, days);
+      const targetUser = users.find((u) => u.id === req.params.id);
+      ipFirewall.logAuditEvent({
+        type: 'admin_action',
+        actorEmail: (req as any).auth?.email,
+        targetUserId: req.params.id,
+        targetEmail: targetUser?.email,
+        ip: ipFirewall.extractClientIp(req),
+        details: `Extended 10-day free trial for ${targetUser?.email || req.params.id} (+${Math.round(days)}d)`,
+      });
+      io.emit('admin:users-changed');
+      if (targetUser) {
+        io.to(`user:${targetUser.id}`).emit('user:plan-updated', targetUser);
+      }
+      res.json({ ok: true, users });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Trial extension failed.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/users/:id/plan', requireAdminRole as any, (req, res) => {
+    try {
+      const rawPlan = String(req.body?.plan || 'trial');
+      const plan: SubscriptionPlan =
+        rawPlan === 'pro' || rawPlan === 'unlimited' ? rawPlan : 'trial';
+      const users = userManager.setUserPlan(req.params.id, plan);
+      const targetUser = users.find((u) => u.id === req.params.id);
+      ipFirewall.logAuditEvent({
+        type: 'admin_action',
+        actorEmail: (req as any).auth?.email,
+        targetUserId: req.params.id,
+        targetEmail: targetUser?.email,
+        ip: ipFirewall.extractClientIp(req),
+        details: `Updated subscription plan for ${targetUser?.email || req.params.id} to ${plan}`,
+      });
+      io.emit('admin:users-changed');
+      if (targetUser) {
+        io.to(`user:${targetUser.id}`).emit('user:plan-updated', targetUser);
+      }
+      res.json({ ok: true, users });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Plan update failed.';
       res.status(400).json({ error: msg });
     }
   });
@@ -745,6 +858,58 @@ async function startServer() {
   });
 
   // Protected Bot & Control Endpoints (Per-User Account Isolated)
+  // Enforce maintenance mode & 10-day free trial gate on non-admin operational API endpoints
+  app.use('/api', (req, res, next) => {
+    const p = req.path || '';
+    if (
+      p === '/health' ||
+      p.startsWith('/auth/') ||
+      p.startsWith('/admin/') ||
+      p === '/system/alert' ||
+      p === '/sms/webhook' ||
+      p.startsWith('/media/')
+    ) {
+      next();
+      return;
+    }
+
+    const { token } = resolveRequestToken(req);
+    const auth = verifyAuthToken(token);
+    if (!auth) {
+      next();
+      return;
+    }
+
+    const isAdmin =
+      auth.role === 'admin' ||
+      auth.email.toLowerCase() === 'affulnana112@gmail.com' ||
+      userManager.isAdminUser(auth.userId);
+    if (isAdmin) {
+      next();
+      return;
+    }
+
+    const maint = ipFirewall.getMaintenance();
+    if (maint.enabled) {
+      res.status(503).json({
+        error: maint.message,
+        maintenance: true,
+      });
+      return;
+    }
+
+    if (userManager.isUserTrialExpired(auth.userId)) {
+      res.status(402).json({
+        error:
+          'Your 10-day free trial has ended. Upgrade to Pro or contact the administrator to continue.',
+        trialExpired: true,
+      });
+      return;
+    }
+
+    next();
+  });
+
   app.get('/api/bot/state', requireDashboardAuth, (req, res) => {
     const mgr = getWhatsAppManager((req as any).auth?.userId);
     res.json({
@@ -808,6 +973,46 @@ async function startServer() {
         err instanceof Error ? err.message : 'Failed to generate QR code.';
       res.status(400).json({ error: message });
     }
+  });
+
+  app.post('/api/bot/test-self', requireDashboardAuth, async (req, res) => {
+    try {
+      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const result = await mgr.sendSelfTestPing();
+      res.json({ ...result, state: mgr.getState() });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Self-chat diagnostic ping failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/system/diagnostics', requireDashboardAuth, (req, res) => {
+    const auth = (req as any).auth as { userId?: string; email?: string; role?: string } | undefined;
+    const mgr = getWhatsAppManager(auth?.userId);
+    const st = mgr.getState();
+    const safeUser = auth?.userId ? userManager.getSafeUserById(auth.userId) : undefined;
+    res.json({
+      ok: true,
+      timestamp: new Date().toISOString(),
+      services: {
+        geminiConfigured: geminiService.isConfigured(),
+        cloudSqlConfigured: isCloudSqlConfigured(),
+        firebaseAdminReady: Boolean(adminAuth),
+        whatsappStatus: st.status,
+        commandsCount: st.totalCommandsCount,
+        batteryLevel: st.batteryLevel ?? null,
+        phonePlugged: st.phonePlugged ?? null,
+      },
+      account: safeUser
+        ? {
+            plan: safeUser.plan,
+            daysRemaining: safeUser.daysRemaining,
+            isTrialExpired: safeUser.isTrialExpired,
+            trialExpiresAt: safeUser.trialExpiresAt ?? null,
+          }
+        : null,
+    });
   });
 
   // Cached Audio Stream & Download Endpoint for In-Web Command Playback (.play / .audius / .audiodl)
@@ -883,7 +1088,7 @@ async function startServer() {
     }
   });
 
-  // Universal In-Web Music Engine (SoundCloud + Bilibili + Audius Full Masters + Deezer + iTunes Global Catalog)
+  // Universal In-Web Music Engine (Live 2026 Global/Regional Charts + Full-Length MP3 Engine)
   app.get('/api/media/search-music', async (req, res) => {
     try {
       const q = String(req.query.q || '').trim();
@@ -891,128 +1096,201 @@ async function startServer() {
         return res.json({ tracks: [] });
       }
 
-      const isGenericTrending =
-        /^(top global hits|trending|global hits|top hits)$/i.test(q);
-      const audiusUrl = isGenericTrending
-        ? `https://api.audius.co/v1/tracks/trending?app_name=MARISEL_X_ULTRA&limit=24`
-        : `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=MARISEL_X_ULTRA&limit=24`;
+      const qLow = q.toLowerCase();
+      const mapFullTrackUrls = (artist: string, title: string) => {
+        const cleanQuery = `${artist} ${title}`.trim();
+        return {
+          streamUrl: `/api/media/play-query?q=${encodeURIComponent(cleanQuery)}`,
+          downloadUrl: `/api/media/play-query?q=${encodeURIComponent(cleanQuery)}&download=1`,
+        };
+      };
 
-      const [enhancedFull, audiusResult, itunesResult, deezerResult] = await Promise.allSettled([
-        isGenericTrending ? Promise.resolve([]) : searchEnhancedCatalogTracks(q),
-        fetch(audiusUrl, { signal: AbortSignal.timeout(7000) }).then((r) =>
-          r.ok ? r.json() : { data: [] }
-        ),
-        fetch(
-          `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=28`,
-          { signal: AbortSignal.timeout(7000) }
-        ).then((r) => (r.ok ? r.json() : { results: [] })),
-        fetch(
-          `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=16`,
-          { signal: AbortSignal.timeout(6000) }
-        ).then((r) => (r.ok ? r.json() : { data: [] })),
-      ]);
+      const parseItunesRss = (json: any, genreLabel: string) => {
+        const entries = json?.feed?.entry;
+        if (!Array.isArray(entries)) return [];
+        return entries
+          .map((e: any, idx: number) => {
+            const title = String(e?.['im:name']?.label || '').trim();
+            const artist = String(e?.['im:artist']?.label || '').trim();
+            if (!title || !artist) return null;
+            const images = Array.isArray(e?.['im:image']) ? e['im:image'] : [];
+            const rawImg = String(images[images.length - 1]?.label || '');
+            const coverUrl = rawImg
+              ? rawImg.replace(/\d+x\d+bb/, '600x600bb')
+              : '/assets/images/music_studio_cover.jpg';
+            const releaseDate = String(e?.['im:releaseDate']?.label || '');
+            const year = releaseDate ? releaseDate.slice(0, 4) : '2026';
+            const urls = mapFullTrackUrls(artist, title);
+            return {
+              id: `chart_it_${e?.id?.attributes?.['im:id'] || idx}_${Date.now()}`,
+              title,
+              artist,
+              album: String(e?.['im:collection']?.['im:name']?.label || 'Chart Single'),
+              genre: String(e?.category?.attributes?.label || genreLabel),
+              durationSec: 205,
+              coverUrl,
+              ...urls,
+              year,
+              isFullTrack: true,
+              source: 'Live Chart · Full MP3',
+            };
+          })
+          .filter(Boolean) as any[];
+      };
 
-      const audiusTracks =
-        audiusResult.status === 'fulfilled' && Array.isArray((audiusResult.value as any)?.data)
-          ? (audiusResult.value as any).data
-              .filter((t: any) => t?.id && t?.title && t.is_streamable === true)
-              .map((t: any) => {
-                const rawStream = `https://api.audius.co/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=MARISEL_X_ULTRA`;
-                const artwork =
-                  t.artwork?.['480x480'] ||
-                  t.artwork?.['1000x1000'] ||
-                  t.artwork?.['150x150'] ||
-                  '/src/assets/images/music_studio_cover.jpg';
-                const artistName = t.user?.name || 'Independent Artist';
-                return {
-                  id: `audius_${t.id}`,
-                  title: t.title || 'Untitled Track',
-                  artist: artistName,
-                  album: t.mood || 'Full Master',
-                  genre: t.genre || 'Electronic / Global',
-                  durationSec: Number(t.duration) || 180,
-                  coverUrl: artwork,
-                  streamUrl: `/api/media/stream-audio?url=${encodeURIComponent(rawStream)}`,
-                  downloadUrl: `/api/media/download-audio?url=${encodeURIComponent(rawStream)}&title=${encodeURIComponent(t.title || 'track')}&artist=${encodeURIComponent(artistName)}`,
-                  year: t.release_date ? String(t.release_date).slice(0, 4) : '2025',
-                  isFullTrack: true,
-                  source: 'Full Master',
-                  plays: Number(t.play_count) || 0,
-                };
-              })
-          : [];
+      const parseDeezerList = (json: any, genreLabel: string) => {
+        const data = json?.data;
+        if (!Array.isArray(data)) return [];
+        return data
+          .filter((t: any) => t?.title && t?.artist?.name)
+          .map((t: any) => {
+            const title = String(t.title).trim();
+            const artist = String(t.artist.name).trim();
+            const urls = mapFullTrackUrls(artist, title);
+            return {
+              id: `dz_${t.id}`,
+              title,
+              artist,
+              album: t.album?.title || 'Single',
+              genre: genreLabel,
+              durationSec: Number(t.duration) || 200,
+              coverUrl:
+                t.album?.cover_big ||
+                t.album?.cover_medium ||
+                '/assets/images/music_studio_cover.jpg',
+              ...urls,
+              year: '2026',
+              isFullTrack: true,
+              source: 'Full Track Engine',
+            };
+          });
+      };
 
-      const itunesTracks =
-        itunesResult.status === 'fulfilled' && Array.isArray((itunesResult.value as any)?.results)
-          ? (itunesResult.value as any).results
-              .filter((t: any) => t?.previewUrl)
-              .map((t: any) => ({
+      let tracks: any[] = [];
+      const seenKeys = new Set<string>();
+      const pushUnique = (list: any[]) => {
+        for (const item of list) {
+          if (!item) continue;
+          const cleanT = String(item.title).toLowerCase().replace(/\s*[\(\[].*?[\)\]]/g, '').trim();
+          const cleanA = String(item.artist).toLowerCase().split(/[,&]/)[0].trim();
+          const key = `${cleanA}::${cleanT}`;
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          tracks.push(item);
+        }
+      };
+
+      // Station & Live Chart Modes (No stale compilation searches or obscure old tracks)
+      if (/^(top global hits|trending|global hits|top hits|chart: global)$/i.test(qLow)) {
+        const [dzGlobal, itUs, itNg] = await Promise.allSettled([
+          fetch('https://api.deezer.com/chart/0/tracks?limit=24', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+          fetch('https://itunes.apple.com/us/rss/topsongs/limit=24/json', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+          fetch('https://itunes.apple.com/ng/rss/topsongs/limit=10/json', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+        ]);
+        if (dzGlobal.status === 'fulfilled') pushUnique(parseDeezerList(dzGlobal.value, 'Global Chart'));
+        if (itUs.status === 'fulfilled') pushUnique(parseItunesRss(itUs.value, 'Global Top'));
+        if (itNg.status === 'fulfilled') pushUnique(parseItunesRss(itNg.value, 'Afrobeats Chart'));
+      } else if (/afrobeats/i.test(qLow)) {
+        const [itNg, itGh, dzAf] = await Promise.allSettled([
+          fetch('https://itunes.apple.com/ng/rss/topsongs/limit=25/json', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+          fetch('https://itunes.apple.com/gh/rss/topsongs/limit=15/json', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+          fetch('https://api.deezer.com/chart/2/tracks?limit=15', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+        ]);
+        if (itNg.status === 'fulfilled') pushUnique(parseItunesRss(itNg.value, 'Afrobeats'));
+        if (itGh.status === 'fulfilled') pushUnique(parseItunesRss(itGh.value, 'Afrobeats'));
+        if (dzAf.status === 'fulfilled') pushUnique(parseDeezerList(dzAf.value, 'Afrobeats'));
+      } else if (/amapiano/i.test(qLow)) {
+        const [itZa, dzSearch] = await Promise.allSettled([
+          fetch('https://itunes.apple.com/za/rss/topsongs/limit=25/json', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})),
+          fetch('https://api.deezer.com/search?q=amapiano&limit=12', { signal: AbortSignal.timeout(6000) }).then((r) => (r.ok ? r.json() : {})),
+        ]);
+        if (itZa.status === 'fulfilled') pushUnique(parseItunesRss(itZa.value, 'Amapiano'));
+        if (dzSearch.status === 'fulfilled') pushUnique(parseDeezerList(dzSearch.value, 'Amapiano'));
+      } else if (/^(chart:\s*)?(hip[- ]?hop|rap)/i.test(qLow) && qLow.length < 30) {
+        const dzHip = await fetch('https://api.deezer.com/chart/116/tracks?limit=25', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        pushUnique(parseDeezerList(dzHip, 'Hip-Hop / Rap'));
+      } else if (/^(chart:\s*)?(r&b|rnb|soul)/i.test(qLow) && qLow.length < 25) {
+        const dzRnb = await fetch('https://api.deezer.com/chart/165/tracks?limit=25', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        pushUnique(parseDeezerList(dzRnb, 'R&B / Soul'));
+      } else if (/^(chart:\s*)?(pop hits|pop)$/i.test(qLow)) {
+        const dzPop = await fetch('https://api.deezer.com/chart/132/tracks?limit=25', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        pushUnique(parseDeezerList(dzPop, 'Pop Hits'));
+      } else if (/^(chart:\s*)?electronic/i.test(qLow) && qLow.length < 28) {
+        const dzElec = await fetch('https://api.deezer.com/chart/113/tracks?limit=25', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        pushUnique(parseDeezerList(dzElec, 'Electronic'));
+      } else if (/^(chart:\s*)?reggae/i.test(qLow) && qLow.length < 25) {
+        const dzReg = await fetch('https://api.deezer.com/chart/144/tracks?limit=25', { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+        pushUnique(parseDeezerList(dzReg, 'Reggae / Dancehall'));
+      } else {
+        // Direct user search (artist, song, album, or Lo-Fi/Gospel)
+        const wantAudius = /\b(lofi|lo-fi|chill beats|synthwave|instrumental|audius)\b/i.test(qLow);
+        const [dzRes, itRes, enhancedRes, audiusRes] = await Promise.allSettled([
+          fetch(`https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=18`, { signal: AbortSignal.timeout(6000) }).then((r) => (r.ok ? r.json() : { data: [] })),
+          fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=18`, { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : { results: [] })),
+          searchEnhancedCatalogTracks(q),
+          wantAudius
+            ? fetch(`https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=MARISEL_X_ULTRA&limit=15`, { signal: AbortSignal.timeout(6500) }).then((r) => (r.ok ? r.json() : { data: [] }))
+            : Promise.resolve({ data: [] }),
+        ]);
+
+        if (dzRes.status === 'fulfilled') pushUnique(parseDeezerList(dzRes.value, 'Music'));
+        if (itRes.status === 'fulfilled' && Array.isArray((itRes.value as any)?.results)) {
+          const itList = (itRes.value as any).results
+            .filter((t: any) => t?.trackName && t?.artistName)
+            .map((t: any) => {
+              const title = String(t.trackName).trim();
+              const artist = String(t.artistName).trim();
+              const urls = mapFullTrackUrls(artist, title);
+              return {
                 id: `itunes_${t.trackId}`,
-                title: t.trackName || 'Unknown Track',
-                artist: t.artistName || 'Unknown Artist',
+                title,
+                artist,
                 album: t.collectionName || 'Single',
                 genre: t.primaryGenreName || 'Music',
-                durationSec: t.trackTimeMillis ? Math.round(t.trackTimeMillis / 1000) : 180,
+                durationSec: t.trackTimeMillis ? Math.round(t.trackTimeMillis / 1000) : 200,
                 coverUrl:
                   (t.artworkUrl100 || '').replace('100x100bb', '600x600bb') ||
-                  '/src/assets/images/music_studio_cover.jpg',
-                streamUrl: `/api/media/stream-audio?url=${encodeURIComponent(t.previewUrl)}`,
-                downloadUrl: `/api/media/download-audio?url=${encodeURIComponent(t.previewUrl)}&title=${encodeURIComponent(t.trackName || 'track')}&artist=${encodeURIComponent(t.artistName || 'artist')}`,
-                year: t.releaseDate ? String(t.releaseDate).slice(0, 4) : '2025',
-                isFullTrack: false,
-                source: 'Radio Preview',
-                trackPrice: t.trackPrice ? `$${t.trackPrice}` : undefined,
-              }))
-          : [];
-
-      const deezerTracks =
-        deezerResult.status === 'fulfilled' && Array.isArray((deezerResult.value as any)?.data)
-          ? (deezerResult.value as any).data
-              .filter((t: any) => t?.preview && t?.title)
-              .map((t: any) => ({
-                id: `deezer_${t.id}`,
-                title: t.title || 'Unknown Track',
-                artist: t.artist?.name || 'Unknown Artist',
-                album: t.album?.title || 'Single',
-                genre: 'Global Chart',
+                  '/assets/images/music_studio_cover.jpg',
+                ...urls,
+                year: t.releaseDate ? String(t.releaseDate).slice(0, 4) : '2026',
+                isFullTrack: true,
+                source: 'Full Track Engine',
+              };
+            });
+          pushUnique(itList);
+        }
+        if (enhancedRes.status === 'fulfilled' && Array.isArray(enhancedRes.value)) {
+          pushUnique(enhancedRes.value);
+        }
+        if (audiusRes.status === 'fulfilled' && Array.isArray((audiusRes.value as any)?.data)) {
+          const audList = (audiusRes.value as any).data
+            .filter((t: any) => t?.id && t?.title && t.is_streamable === true)
+            .map((t: any) => {
+              const rawStream = `https://api.audius.co/v1/tracks/${encodeURIComponent(t.id)}/stream?app_name=MARISEL_X_ULTRA`;
+              const artistName = t.user?.name || 'Artist';
+              return {
+                id: `audius_${t.id}`,
+                title: t.title,
+                artist: artistName,
+                album: t.mood || 'Full Master',
+                genre: t.genre || 'Beats',
                 durationSec: Number(t.duration) || 180,
                 coverUrl:
-                  t.album?.cover_big ||
-                  t.album?.cover_medium ||
-                  '/src/assets/images/music_studio_cover.jpg',
-                streamUrl: `/api/media/stream-audio?url=${encodeURIComponent(t.preview)}`,
-                downloadUrl: `/api/media/download-audio?url=${encodeURIComponent(t.preview)}&title=${encodeURIComponent(t.title || 'track')}&artist=${encodeURIComponent(t.artist?.name || 'artist')}`,
-                year: '2025',
-                isFullTrack: false,
-                source: 'Chart Preview',
-              }))
-          : [];
-
-      // Prioritize verified full-track masters first, then interleave remaining sources without duplicates
-      const enhancedTracks =
-        enhancedFull.status === 'fulfilled' && Array.isArray(enhancedFull.value)
-          ? enhancedFull.value
-          : [];
-      const seenKeys = new Set<string>();
-      const tracks: any[] = [];
-      for (const item of enhancedTracks) {
-        const dedupeKey = `${item.artist.toLowerCase()}::${item.title.toLowerCase()}`;
-        if (seenKeys.has(dedupeKey)) continue;
-        seenKeys.add(dedupeKey);
-        tracks.push(item);
-      }
-      const chartPool = [...itunesTracks, ...deezerTracks];
-      const maxLen = Math.max(audiusTracks.length, chartPool.length);
-      for (let i = 0; i < maxLen; i++) {
-        for (const item of [audiusTracks[i], chartPool[i]]) {
-          if (!item) continue;
-          const dedupeKey = `${item.artist.toLowerCase()}::${item.title.toLowerCase()}`;
-          if (seenKeys.has(dedupeKey)) continue;
-          seenKeys.add(dedupeKey);
-          tracks.push(item);
+                  t.artwork?.['480x480'] ||
+                  t.artwork?.['1000x1000'] ||
+                  '/assets/images/music_studio_cover.jpg',
+                streamUrl: `/api/media/stream-audio?url=${encodeURIComponent(rawStream)}`,
+                downloadUrl: `/api/media/download-audio?url=${encodeURIComponent(rawStream)}&title=${encodeURIComponent(t.title)}&artist=${encodeURIComponent(artistName)}`,
+                year: t.release_date ? String(t.release_date).slice(0, 4) : '2026',
+                isFullTrack: true,
+                source: 'Audius Master',
+              };
+            });
+          pushUnique(audList);
         }
       }
 
+      tracks = tracks.slice(0, 32);
       res.json({ tracks, total: tracks.length });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to search music catalogue';
@@ -1155,7 +1433,7 @@ async function startServer() {
           genre: 'Sci-Fi / Cyberpunk',
           director: 'Ian Hubert',
           cast: 'Derek de Lint, Sergio Hasselbaink',
-          posterUrl: '/src/assets/images/cinema_scifi_poster.jpg',
+          posterUrl: '/assets/images/cinema_scifi_poster.jpg',
           synopsis: 'In a dystopian future Amsterdam, a group of desperate warriors and scientists try to save humanity by staging a crucial event in time.',
           ...makeProxiedVideo('https://archive.org/download/Tears-of-Steel/tears_of_steel_1080p.mp4', 'Tears_of_Steel'),
           quality: '1080p Full HD',
@@ -1170,7 +1448,7 @@ async function startServer() {
           genre: 'Sci-Fi / Thriller',
           director: 'Bassam Kurdali',
           cast: 'Cas Jansen, Tygo Gernandt',
-          posterUrl: '/src/assets/images/cinema_action_poster.jpg',
+          posterUrl: '/assets/images/cinema_action_poster.jpg',
           synopsis: 'Two travelers wander through the surreal labyrinthine core of an infinite, self-evolving technological supercomputer.',
           ...makeProxiedVideo('https://archive.org/download/ElephantsDream/ed_1024.mp4', 'Elephants_Dream'),
           quality: '1024p HD',
@@ -1185,7 +1463,7 @@ async function startServer() {
           genre: 'Animation / Adventure',
           director: 'Sacha Goedegebure',
           cast: 'Blender Animation Studio',
-          posterUrl: '/src/assets/images/cinema_fantasy_poster.jpg',
+          posterUrl: '/assets/images/cinema_fantasy_poster.jpg',
           synopsis: 'A gentle forest giant confronts a trio of mischievous rodents after they push his patience too far.',
           ...makeProxiedVideo('https://archive.org/download/BigBuckBunny_328/BigBuckBunny_512kb.mp4', 'Big_Buck_Bunny'),
           quality: 'HD Feature',
@@ -1200,7 +1478,7 @@ async function startServer() {
           genre: 'Sci-Fi / Space Adventure',
           director: 'Antonio Margheriti',
           cast: 'Rik Van Nutter, Gabriella Farinon',
-          posterUrl: '/src/assets/images/cinema_scifi_poster.jpg',
+          posterUrl: '/assets/images/cinema_scifi_poster.jpg',
           synopsis: 'A journalist assigned to an orbital space station becomes humanity’s last hope when a runaway photonic spacecraft threatens Earth.',
           ...makeProxiedVideo('https://archive.org/download/Assignment_Outer_Space/Assignment_Outer_Space.mp4', 'Assignment_Outer_Space'),
           quality: 'Feature Film',
@@ -1215,7 +1493,7 @@ async function startServer() {
           genre: 'Sci-Fi / Thriller',
           director: 'W. Lee Wilder',
           cast: 'Peter Graves, James Seay',
-          posterUrl: '/src/assets/images/cinema_action_poster.jpg',
+          posterUrl: '/assets/images/cinema_action_poster.jpg',
           synopsis: 'An atomic scientist survives a mysterious plane crash only to uncover an extraterrestrial base preparing an invasion beneath the desert.',
           ...makeProxiedVideo('https://archive.org/download/Killers_from_space/Killers_from_space.mp4', 'Killers_from_Space'),
           quality: 'Feature Film',
@@ -1230,7 +1508,7 @@ async function startServer() {
           genre: 'Horror / Classic Fantasy',
           director: 'F.W. Murnau',
           cast: 'Max Schreck, Greta Schröder',
-          posterUrl: '/src/assets/images/cinema_fantasy_poster.jpg',
+          posterUrl: '/assets/images/cinema_fantasy_poster.jpg',
           synopsis: 'Vampire Count Orlok expresses interest in a new residence and becomes obsessed with his real estate agent’s wife in this landmark Gothic thriller.',
           ...makeProxiedVideo('https://archive.org/download/Nosferatu_most_complete_version_93_mins./Nosferatu_1922_Symphony_of_Horror_512kb.mp4', 'Nosferatu_1922'),
           quality: 'Restored Feature',
@@ -2112,15 +2390,31 @@ async function startServer() {
 
   app.post('/api/broadcast', requireDashboardAuth, async (req, res) => {
     try {
-      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const auth = (req as any).auth as
+        | { userId?: string; email?: string; role?: 'admin' | 'user' }
+        | undefined;
+      const mgr = getWhatsAppManager(auth?.userId);
       const message = String(req.body?.message ?? '');
-      const result = await mgr.broadcastMessage(message);
+      const isAdmin =
+        auth?.role === 'admin' ||
+        auth?.email?.toLowerCase() === 'affulnana112@gmail.com' ||
+        userManager.isAdminUser(auth?.userId);
+
+      const result = isAdmin
+        ? await broadcastToAllPairedSelfChats(message)
+        : await mgr.broadcastMessage(message);
+
       mgr.addLog(
         'command',
         'success',
-        `Dashboard broadcast delivered to ${result.sent}/${result.total} chat(s)`
+        `Safe Message-Yourself broadcast delivered to ${result.sent}/${result.total} paired device(s)`
       );
-      res.json({ ...result, state: mgr.getState() });
+      res.json({
+        ...result,
+        scope: isAdmin ? 'all_paired_self_chats' : 'self_chat',
+        pairedSelfChatsCount: getAllPairedSelfChatTargets().length,
+        state: mgr.getState(),
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Broadcast failed.';
       res.status(400).json({ error: message });
@@ -2132,6 +2426,151 @@ async function startServer() {
     mgr.clearLogs();
     io.to(`user:${mgr.userId}`).emit('bot:logs', mgr.getLogs());
     res.json({ ok: true });
+  });
+
+  // ========================================================================
+  // WhatsApp Web Companion Endpoints (Use Linked Account Directly on Web)
+  // ========================================================================
+  app.get('/api/wa/chats', requireDashboardAuth, (req, res) => {
+    const mgr = getWhatsAppManager((req as any).auth?.userId);
+    res.json({ chats: mgr.getWaChats() });
+  });
+
+  app.get('/api/wa/chats/:jid/messages', requireDashboardAuth, (req, res) => {
+    const mgr = getWhatsAppManager((req as any).auth?.userId);
+    const chatJid = decodeURIComponent(req.params.jid || '');
+    if (!chatJid) {
+      res.status(400).json({ error: 'Chat JID is required.' });
+      return;
+    }
+    res.json({ messages: mgr.getWaMessages(chatJid) });
+  });
+
+  app.post('/api/wa/chats/:jid/read', requireDashboardAuth, async (req, res) => {
+    const mgr = getWhatsAppManager((req as any).auth?.userId);
+    const chatJid = decodeURIComponent(req.params.jid || '');
+    if (chatJid) {
+      await mgr.markWaChatRead(chatJid);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/wa/chats/start', requireDashboardAuth, async (req, res) => {
+    try {
+      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const phone = String(req.body?.phone ?? '');
+      const chat = await mgr.startWaChatByPhone(phone);
+      res.json({ ok: true, chat, chats: mgr.getWaChats() });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to start chat.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/wa/presence', requireDashboardAuth, async (req, res) => {
+    const mgr = getWhatsAppManager((req as any).auth?.userId);
+    const chatJid = String(req.body?.chatJid ?? '').trim();
+    const presence = req.body?.presence;
+    if (
+      chatJid &&
+      (presence === 'composing' || presence === 'recording' || presence === 'paused')
+    ) {
+      await mgr.sendWaPresence(chatJid, presence);
+    }
+    res.json({ ok: true });
+  });
+
+  app.post(
+    '/api/wa/messages/send',
+    requireDashboardAuth,
+    express.json({ limit: '20mb' }),
+    async (req, res) => {
+      try {
+        const mgr = getWhatsAppManager((req as any).auth?.userId);
+        const message = await mgr.sendWaWebMessage({
+          chatJid: String(req.body?.chatJid ?? ''),
+          text: typeof req.body?.text === 'string' ? req.body.text : undefined,
+          quotedMessageId:
+            typeof req.body?.quotedMessageId === 'string'
+              ? req.body.quotedMessageId
+              : undefined,
+          attachment: req.body?.attachment,
+        });
+        res.json({ ok: true, message });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to send WhatsApp message.';
+        res.status(400).json({ error: message });
+      }
+    }
+  );
+
+  app.post('/api/wa/messages/react', requireDashboardAuth, async (req, res) => {
+    try {
+      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const chatJid = String(req.body?.chatJid ?? '').trim();
+      const messageId = String(req.body?.messageId ?? '').trim();
+      const emoji = String(req.body?.emoji ?? '');
+      if (!chatJid || !messageId) {
+        res.status(400).json({ error: 'chatJid and messageId are required.' });
+        return;
+      }
+      await mgr.reactToWaMessage(chatJid, messageId, emoji);
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Reaction failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/wa/messages/delete', requireDashboardAuth, async (req, res) => {
+    try {
+      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const chatJid = String(req.body?.chatJid ?? '').trim();
+      const messageId = String(req.body?.messageId ?? '').trim();
+      if (!chatJid || !messageId) {
+        res.status(400).json({ error: 'chatJid and messageId are required.' });
+        return;
+      }
+      await mgr.deleteWaMessage(chatJid, messageId);
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Delete failed.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/wa/avatar/:jid', requireDashboardAuth, async (req, res) => {
+    const mgr = getWhatsAppManager((req as any).auth?.userId);
+    const jid = decodeURIComponent(req.params.jid || '');
+    const url = jid ? await mgr.getWaAvatarUrl(jid) : null;
+    res.json({ url });
+  });
+
+  app.get('/api/wa/media/:messageId', requireDashboardAuth, async (req, res) => {
+    try {
+      const mgr = getWhatsAppManager((req as any).auth?.userId);
+      const messageId = String(req.params.messageId || '').trim();
+      if (!messageId) {
+        res.status(400).json({ error: 'Missing message ID.' });
+        return;
+      }
+      const media = await mgr.getWaMediaBuffer(messageId);
+      if (!media) {
+        res.status(404).json({ error: 'Media unavailable or expired.' });
+        return;
+      }
+      res.setHeader('Content-Type', media.mimetype || 'application/octet-stream');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=600');
+      if (media.fileName && req.query.download === '1') {
+        const safeName = media.fileName.replace(/[^\w.\-\s()]/g, '_');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      }
+      res.send(media.buffer);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Media decryption failed.';
+      res.status(500).json({ error: message });
+    }
   });
 
   // ========================================================================
@@ -2496,7 +2935,10 @@ async function startServer() {
   }
 
   const rawPort = Number(process.env.PORT) || 3000;
-  const port = rawPort === 8080 ? 3000 : rawPort;
+  const port =
+    process.env.NODE_ENV !== 'production' && rawPort === 8080
+      ? 3000
+      : rawPort;
   httpServer.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`Port ${port} is already in use. Terminating duplicate instance...`);
@@ -2512,6 +2954,30 @@ async function startServer() {
     initializeAllWhatsAppSessionsOnBoot().catch((err) => {
       console.error('Boot connection error:', err);
     });
+  });
+
+  let shuttingDown = false;
+  const handleGracefulShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Shutdown] Received ${signal}. Flushing WhatsApp auth & closing sockets without logging out...`);
+    try {
+      await shutdownAllWhatsAppManagers();
+    } catch (err) {
+      console.error('[Shutdown] Error while flushing WhatsApp managers:', err);
+    }
+    await new Promise<void>((resolve) => {
+      httpServer.close(() => resolve());
+      setTimeout(resolve, 2500);
+    });
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => {
+    void handleGracefulShutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void handleGracefulShutdown('SIGINT');
   });
 }
 

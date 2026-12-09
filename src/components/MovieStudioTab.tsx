@@ -53,7 +53,7 @@ interface MovieStudioTabProps {
   apiFetch: <T>(url: string, init?: RequestInit) => Promise<T>;
 }
 
-const FALLBACK_POSTER = '/src/assets/images/cinema_scifi_poster.jpg';
+const FALLBACK_POSTER = '/assets/images/cinema_scifi_poster.jpg';
 const WATCHLIST_STORAGE_KEY = 'marisel_movie_watchlist_v1';
 const BOOKMARKS_STORAGE_KEY = 'marisel_movie_bookmarks_v1';
 

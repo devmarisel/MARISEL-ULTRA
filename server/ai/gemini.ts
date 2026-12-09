@@ -131,10 +131,12 @@ class GeminiService {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           const isGemini4 = modelName.startsWith('gemini-4-');
+          const baseInstruction = options?.systemInstruction?.trim() || config.aiPersonality;
+          const systemInstructionWithEmojis = `${baseInstruction} Always include natural, expressive emojis that match the exact topic and actions you are discussing.`;
           const chat = ai.chats.create({
             model: modelName,
             config: {
-              systemInstruction: options?.systemInstruction?.trim() || config.aiPersonality,
+              systemInstruction: systemInstructionWithEmojis,
               ...(!isGemini4 && typeof options?.temperature === 'number'
                 ? { temperature: options.temperature }
                 : {}),

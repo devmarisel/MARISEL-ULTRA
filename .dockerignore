@@ -1,0 +1,14 @@
+node_modules
+dist
+build
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+auth_sessions
+auth_info_baileys
+data
+*.log
+debug.keystore
+coverage

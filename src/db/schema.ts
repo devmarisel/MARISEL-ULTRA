@@ -6,6 +6,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -37,6 +38,41 @@ export const cloudWorkspaceEntries = pgTable('cloud_workspace_entries', {
   folder: text('folder').notNull().default('projects'),
   content: text('content').notNull(),
   createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const whatsappAuthEntries = pgTable(
+  'whatsapp_auth_entries',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: text('tenant_id').notNull(),
+    authKey: text('auth_key').notNull(),
+    dataJson: text('data_json').notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('whatsapp_auth_tenant_key_idx').on(
+      table.tenantId,
+      table.authKey
+    ),
+  ]
+);
+
+export const whatsappTenantStates = pgTable('whatsapp_tenant_states', {
+  id: serial('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().unique(),
+  configJson: text('config_json'),
+  knownChatsJson: text('known_chats_json'),
+  chatbotChatsJson: text('chatbot_chats_json'),
+  statsJson: text('stats_json'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const dashboardAccounts = pgTable('dashboard_accounts', {
+  id: serial('id').primaryKey(),
+  accountId: text('account_id').notNull().unique(),
+  email: text('email').notNull(),
+  accountJson: text('account_json').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
 export const usersRelations = relations(users, ({ many }) => ({

@@ -258,9 +258,8 @@ export function AiSandboxTab({ apiFetch }: AiSandboxTabProps) {
               onChange={(e) => setModelName(e.target.value)}
               className="w-full h-10 bg-[#090D14] border border-white/[0.09] rounded-lg px-3 text-xs text-white font-mono focus:outline-none focus:border-emerald-500"
             >
-              <option value="gemini-4-hydrogen">gemini-4-hydrogen (Fast)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Reasoning)</option>
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Balanced)</option>
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen (Flagship Speed & Reasoning)</option>
+              <option value="gemini-3.1-flash-lite">gemini-3.1-flash-lite (Ultra-Low Latency)</option>
             </select>
           </div>
 
@@ -457,7 +456,7 @@ export function AiSandboxTab({ apiFetch }: AiSandboxTabProps) {
             <button
               type="submit"
               disabled={submitting || !userPrompt.trim()}
-              className="h-11 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-2 transition-colors cursor-pointer shrink-0"
+              className="h-11 px-5 rounded-lg mx-accent-btn disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer shrink-0"
             >
               <Send className="w-4 h-4" />
               <span>Send</span>
